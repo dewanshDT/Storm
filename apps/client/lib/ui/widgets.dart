@@ -896,6 +896,22 @@ class NotificationGroupRow extends StatelessWidget {
   }
 }
 
+/// A controller that draws every character but a newline as a bullet, so a
+/// multiline secret (a pasted private key) can be hidden: Flutter refuses
+/// `obscureText` on more than one line. The text itself is unchanged.
+class MaskedTextController extends TextEditingController {
+  MaskedTextController({super.text});
+
+  static final _visible = RegExp(r'[^\n]');
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) => TextSpan(style: style, text: text.replaceAll(_visible, '\u2022'));
+}
+
 /// A themed text field. Never sets a border: passing one discards the fill,
 /// stroke and `rControl` radius that `inputDecorationTheme` supplies.
 class StormInput extends StatelessWidget {

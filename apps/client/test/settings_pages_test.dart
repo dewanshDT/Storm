@@ -120,6 +120,7 @@ void main() {
       'Notifications',
       'Integrations',
       'Claude login',
+      'Credentials',
       'Storage',
       'Connection',
       'Advanced',
@@ -134,7 +135,7 @@ void main() {
       expect([for (final p in kSettingsPages) p.label], order);
       expect([
         for (final p in kSettingsPages.where((p) => p.storm)) p.label,
-      ], order.sublist(3, 12));
+      ], order.sublist(3, 13));
       double top(String id) =>
           tester.getTopLeft(find.byKey(Key('settings-nav-$id'))).dy;
       final ids = [for (final p in kSettingsPages) p.id];
@@ -584,6 +585,57 @@ void main() {
       await open(tester, c, 'ai');
       await tapKey(tester, 'go-access');
       expect(location(c), Routes.settingsPage('access'));
+      await disposeShell(tester, c);
+    });
+  });
+
+  group('Credentials', () {
+    MockClient credentials(String status) => MockClient((req) async {
+      if (req.url.path == '/v1/credentials') {
+        return http.Response(
+          jsonEncode({
+            'credentials': [
+              {
+                'id': 'cred_1',
+                'name': 'CF_TOKEN',
+                'kind': 'secret',
+                'description': '',
+                'env': null,
+                'scope': {'kind': 'global'},
+                'fingerprint': 'ab12cd34',
+                'status': status,
+                'readable_by_agents': true,
+                'sets': <String>[],
+              },
+            ],
+            'sets': <Map<String, dynamic>>[],
+          }),
+          200,
+        );
+      }
+      return http.Response('{"error":"nope"}', 404);
+    });
+
+    for (final size in [phone, desk]) {
+      testWidgets('a credential needing a value puts a dot on the nav '
+          '(${size.width})', (tester) async {
+        final c = shellContainer(credentialsClient: credentials('needs_value'));
+        await pumpShell(tester, c, size: size);
+        c.read(routerProvider).go(Routes.settings);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('credentials-attention')), findsOneWidget);
+        await open(tester, c, 'credentials');
+        expect(find.text('Needs a value'), findsOneWidget);
+        await disposeShell(tester, c);
+      });
+    }
+
+    testWidgets('healthy credentials show no dot', (tester) async {
+      final c = shellContainer(credentialsClient: credentials('active'));
+      await pumpShell(tester, c, size: desk);
+      await open(tester, c, 'credentials');
+      expect(find.text('CF_TOKEN'), findsOneWidget);
+      expect(find.byKey(const Key('credentials-attention')), findsNothing);
       await disposeShell(tester, c);
     });
   });
