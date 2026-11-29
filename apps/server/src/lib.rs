@@ -1219,7 +1219,6 @@ async fn run_serve(args: ServeArgs, diag_ring: storm_diag::Ring) -> Result<()> {
         crate::gateway::Gateway::open(&state_dir, &crate::index::now_rfc3339())
             .context("opening the MCP gateway's store")?,
     );
-    crate::ops::ssh_agent::wire_scope(&agent, &gateway);
     if args.gateway_allow_http_upstreams {
         gateway.set_allow_http_upstreams(true);
         tracing::warn!(
@@ -1275,6 +1274,7 @@ async fn run_serve(args: ServeArgs, diag_ring: storm_diag::Ring) -> Result<()> {
         vapid,
         push_secrets,
     });
+    crate::ops::ssh_agent::wire_scope(&state);
     // Decision 162b: one forwarder for the process's whole life, resuming
     // whatever the queue already holds — a restart needs nothing special,
     // since a pending row is simply one whose `next_attempt` is past.

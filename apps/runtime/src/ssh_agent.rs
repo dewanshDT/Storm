@@ -25,6 +25,7 @@ const MAX_BINDS: usize = 16;
 const MAX_CONNECTIONS: usize = 64;
 const KEYS_TTL: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(60);
 
 const FAILURE: u8 = 5;
 const SUCCESS: u8 = 6;
@@ -82,26 +83,32 @@ impl Agent {
         })
     }
 
+    /// Accepts until its task is aborted, which aborts every connection too.
     pub async fn serve(self: Arc<Self>, listener: UnixListener) {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            };
-            let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-                continue;
-            };
-            let agent = self.clone();
-            tokio::spawn(async move {
-                agent.connection(stream).await;
-                drop(permit);
-            });
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
+                    let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let agent = self.clone();
+                    connections.spawn(async move {
+                        agent.connection(stream).await;
+                        drop(permit);
+                    });
+                }
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
         }
     }
 
-    async fn keys(&self, fresh: bool) -> Vec<Key> {
-        if !fresh
-            && let Some((at, keys)) = &*self.cache.lock().unwrap()
+    async fn keys(&self) -> Vec<Key> {
+        if let Some((at, keys)) = &*self.cache.lock().unwrap()
             && at.elapsed() < KEYS_TTL
         {
             return keys.clone();
@@ -111,9 +118,11 @@ impl Agent {
         keys
     }
 
+    /// One request at a time: only the wait for the next one is bounded, so
+    /// a sign request in flight is never cut short.
     async fn connection(&self, mut stream: UnixStream) {
         let mut state = Connection::default();
-        while let Some(message) = read_frame(&mut stream).await {
+        while let Ok(Some(message)) = tokio::time::timeout(IDLE, read_frame(&mut stream)).await {
             let reply = self.handle(&mut state, &message).await;
             if write_frame(&mut stream, &reply).await.is_err() {
                 return;
@@ -134,7 +143,7 @@ impl Agent {
     }
 
     async fn identities(&self, conn: &mut Connection) -> Vec<u8> {
-        let ours = self.keys(false).await;
+        let ours = self.keys().await;
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = ours
             .iter()
             .map(|k| (k.blob.clone(), k.name.clone().into_bytes()))
@@ -162,10 +171,7 @@ impl Agent {
         let (Some(blob), Some(data), Some(flags)) = (r.string(), r.string(), r.u32()) else {
             return vec![FAILURE];
         };
-        let mut key = self.keys(false).await.into_iter().find(|k| k.blob == blob);
-        if key.is_none() && self.upstream.is_none() {
-            key = self.keys(true).await.into_iter().find(|k| k.blob == blob);
-        }
+        let key = self.keys().await.into_iter().find(|k| k.blob == blob);
         let Some(key) = key else {
             return self
                 .ask_upstream(conn, message)
@@ -204,9 +210,11 @@ impl Agent {
                 else {
                     return vec![FAILURE];
                 };
-                if conn.binds.len() >= MAX_BINDS || !r.is_empty() {
+                let direct = forwarding == 0;
+                if conn.binds.len() >= MAX_BINDS || !r.is_empty() || (direct && conn.direct) {
                     return vec![FAILURE];
                 }
+                conn.direct |= direct;
                 conn.binds.push(Bind {
                     hostkey: hostkey.to_vec(),
                     session_id: session_id.to_vec(),
@@ -250,6 +258,8 @@ impl Agent {
 #[derive(Default)]
 struct Connection {
     binds: Vec<Bind>,
+    /// A non-forwarding bind has been taken: another is refused.
+    direct: bool,
     forwarded: Vec<Vec<u8>>,
     upstream: Option<UnixStream>,
 }
@@ -496,6 +506,61 @@ mod tests {
             seen,
             vec![(b"data".to_vec(), 2, 1), (b"data".to_vec(), 4, 0)]
         );
+    }
+
+    #[tokio::test]
+    async fn a_second_direct_bind_is_refused_but_forwarding_binds_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = start(Agent::new(fake(false), None), dir.path());
+        let mut c = UnixStream::connect(&path).await.unwrap();
+        let mut forwarded = bind_message();
+        *forwarded.last_mut().unwrap() = 1;
+        assert_eq!(call(&mut c, &forwarded).await, vec![SUCCESS]);
+        assert_eq!(call(&mut c, &bind_message()).await, vec![SUCCESS]);
+        assert_eq!(call(&mut c, &bind_message()).await, vec![FAILURE]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_is_closed_and_aborting_serve_closes_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, path) = bind(dir.path(), false).unwrap();
+        let task = tokio::spawn(Agent::new(fake(false), None).serve(listener));
+        let mut idle = UnixStream::connect(&path).await.unwrap();
+        assert_eq!(
+            call(&mut idle, &[REQUEST_IDENTITIES]).await[0],
+            IDENTITIES_ANSWER
+        );
+        tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
+        assert!(
+            read_frame(&mut idle).await.is_none(),
+            "closed after the idle wait"
+        );
+        let mut live = UnixStream::connect(&path).await.unwrap();
+        assert_eq!(
+            call(&mut live, &[REQUEST_IDENTITIES]).await[0],
+            IDENTITIES_ANSWER
+        );
+        task.abort();
+        let _ = task.await;
+        assert!(
+            read_frame(&mut live).await.is_none(),
+            "aborted with the listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_does_not_bypass_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fake(false);
+        let path = start(Agent::new(backend.clone(), None), dir.path());
+        let mut c = UnixStream::connect(&path).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                call(&mut c, &sign_message(b"unknown", 0)).await,
+                vec![FAILURE]
+            );
+        }
+        assert_eq!(*backend.fetched.lock().unwrap(), 1);
     }
 
     #[tokio::test]

@@ -4916,7 +4916,6 @@ pub(crate) mod tests {
         let agent = Arc::new(crate::agent::AgentManager::open(&state_dir).unwrap());
         let gateway =
             Arc::new(crate::gateway::Gateway::open(&state_dir, "2026-10-05T00:00:00Z").unwrap());
-        crate::ops::ssh_agent::wire_scope(&agent, &gateway);
         let host_names = auth_db.host_names().unwrap();
         let feedback = crate::feedback::Feedback::open(&state_dir).unwrap();
         let vapid = Arc::new(crate::push::vapid::load_or_create(&mut auth_db, &state_dir).unwrap());
@@ -4950,6 +4949,7 @@ pub(crate) mod tests {
             vapid,
             push_secrets,
         });
+        crate::ops::ssh_agent::wire_scope(&state);
         (
             router(state.clone(), crate::mcp::McpOptions { allowed_hosts }),
             identity,

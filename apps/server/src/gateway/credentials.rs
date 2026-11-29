@@ -337,7 +337,9 @@ pub fn known_hosts_line(line: &str) -> Result<String, Code> {
     else {
         return Err(bad_binding());
     };
-    if patterns.starts_with('@') {
+    let is_key_type =
+        |t: &str| t.starts_with("ssh-") || t.starts_with("ecdsa-") || t.starts_with("sk-");
+    if patterns.starts_with('@') || is_key_type(patterns) || ktype.contains("-cert-") {
         return Err(bad_binding());
     }
     for p in patterns.split(',') {
@@ -1292,7 +1294,7 @@ pub fn use_hint(kind: Kind, name: &str, host_has_kind: bool) -> String {
         return NOT_AVAILABLE.to_string();
     }
     match kind {
-        Kind::Ssh => "ssh/scp/git as usual — SSH_AUTH_SOCK is Storm's agent".into(),
+        Kind::Ssh => "ssh/scp/git as usual — SSH_AUTH_SOCK is Storm's agent (agent forwarding (-A) is not supported)".into(),
         Kind::Http => format!("$STORM_CRED_{name} is a base URL that adds the credential"),
         Kind::Secret => format!("storm-runtime secret run {name} -- <cmd>"),
     }
@@ -1859,6 +1861,11 @@ mod tests {
             "github.com ssh-ed25519".to_string(),
             "github.com ssh-ed25519 AAAA".to_string(),
             format!("@cert-authority *.example {}", ED_PUB.trim()),
+            ED_PUB.trim().to_string(),
+            format!(
+                "h.example ssh-ed25519-cert-v01@openssh.com {}",
+                ED_PUB.trim().split_whitespace().nth(1).unwrap()
+            ),
             format!("* {}", ED_PUB.trim()),
             format!("*,?? {}", ED_PUB.trim()),
             format!("*.example.com {}", ED_PUB.trim()),
@@ -2369,7 +2376,7 @@ mod tests {
     fn use_hints_are_exact_and_gated_on_the_host() {
         assert_eq!(
             use_hint(Kind::Ssh, "K", true),
-            "ssh/scp/git as usual — SSH_AUTH_SOCK is Storm's agent"
+            "ssh/scp/git as usual — SSH_AUTH_SOCK is Storm's agent (agent forwarding (-A) is not supported)"
         );
         assert_eq!(
             use_hint(Kind::Http, "GH", true),

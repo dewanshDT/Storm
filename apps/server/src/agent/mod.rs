@@ -109,9 +109,9 @@ pub struct StartCredentials {
     pub ssh: bool,
 }
 
-/// Whether a session on a host working in a directory has an ssh credential
-/// in scope, asked of the gateway (decision 165-3).
-pub type SshScope = std::sync::Arc<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
+/// Whether a session (its id, then its host's) has an ssh credential in
+/// scope, by the same rule signing applies (decision 165-3).
+pub type SshScope = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// A command to a host, sent down its link (freeze §11.5).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -2921,8 +2921,7 @@ impl AgentManager {
             launch
         };
         let brightness = TerminalBrightness::parse(req.terminal_brightness.as_deref());
-        let ssh_credentials =
-            self.start_credentials(&req.host_id, &caps, &record.workspace, cwd.as_deref());
+        let ssh_credentials = self.start_credentials(&record.id, &req.host_id, &caps);
         let mut session_live = SessionLive::new();
         session_live.credential = credential.kind();
         session_live.terminal_brightness = brightness;
@@ -2978,21 +2977,19 @@ impl AgentManager {
     }
 
     /// The `start`'s credentials field: set only for a host that says it can
-    /// serve ssh, when the gateway finds an ssh credential in scope for a
-    /// session in `cwd` (else the workspace's path on that host).
+    /// serve ssh, when an ssh credential is in scope for the session. The
+    /// session's record must exist already.
     pub(crate) fn start_credentials(
         &self,
+        session_id: &str,
         host_id: &str,
         caps: &Capabilities,
-        workspace: &str,
-        cwd: Option<&str>,
     ) -> Option<StartCredentials> {
         if !caps.credentials.iter().any(|k| k == "ssh") {
             return None;
         }
         let scope = self.ssh_scope.lock().unwrap().clone()?;
-        let cwd = cwd.or_else(|| caps.workspace_paths.get(workspace).map(String::as_str));
-        scope(host_id, cwd).then_some(StartCredentials { ssh: true })
+        scope(session_id, host_id).then_some(StartCredentials { ssh: true })
     }
 
     pub fn requested_credential(&self, session_id: &str) -> Option<&'static str> {

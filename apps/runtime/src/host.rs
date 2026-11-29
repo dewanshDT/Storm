@@ -8953,7 +8953,8 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
             .await;
         for id in ["ags_SSH", "ags_NOSSH"] {
             wait_for("the CLI's env", || {
-                recorded(roots.path(), "env", id).is_some()
+                recorded(roots.path(), "env", id)
+                    .is_some_and(|e| e.contains("STORM_RUNTIME_SESSION"))
             })
             .await;
         }

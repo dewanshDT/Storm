@@ -13,24 +13,26 @@ use super::gateway_store;
 use crate::api::Shared;
 use crate::auth::hosts::Host;
 use crate::gateway::credentials::{self as cred, Binding, Kind, Row, event, status};
-use crate::gateway::provider::{Code, Secret};
+use crate::gateway::provider::Code;
 use crate::gateway::ssh_sign::{self, Bind, Refusal, SignError};
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const BODY_LIMIT: usize = MAX_BODY_BYTES;
 
-/// Tells the agent manager how to find out whether a session's host and
-/// directory have an ssh credential in scope, for the `start` it sends.
-pub fn wire_scope(
-    agent: &crate::agent::AgentManager,
-    gateway: &std::sync::Arc<crate::gateway::Gateway>,
-) {
-    let gateway = gateway.clone();
-    agent.set_ssh_scope(std::sync::Arc::new(move |host, cwd| {
-        let store = gateway.store.lock().expect("gateway store lock");
-        cred::credentials_in_scope(&store, host, &[cwd])
-            .is_ok_and(|found| found.iter().any(|c| c.kind == Kind::Ssh))
-    }));
+/// Tells the agent manager how to find out whether a session has an ssh
+/// credential in scope, for the `start` it sends: the rule signing applies.
+pub fn wire_scope(state: &Shared) {
+    let weak = std::sync::Arc::downgrade(state);
+    state
+        .agent
+        .set_ssh_scope(std::sync::Arc::new(move |session, host| {
+            let Some(state) = weak.upgrade() else {
+                return false;
+            };
+            let caps = state.agent.host_live(host).capabilities;
+            session_in_scope(&state, session, host, caps.as_ref())
+                .is_ok_and(|(found, _)| found.iter().any(|c| c.kind == Kind::Ssh))
+        }));
 }
 
 #[derive(Debug, Serialize)]
@@ -201,9 +203,8 @@ impl Ctx<'_> {
         Code::new(status, reason)
     }
 
-    async fn refused(&self, row: &Row, why: Refusal) -> Code {
-        self.refuse(Some(row), &row.name, why.code(), StatusCode::FORBIDDEN)
-            .await
+    async fn refused(&self, row: &Row, why: Refusal, status: StatusCode) -> Code {
+        self.refuse(Some(row), &row.name, why.code(), status).await
     }
 }
 
@@ -252,24 +253,38 @@ pub async fn sign(
         .ok_or_else(|| Code::internal("an ssh credential with an unreadable public key"))?;
     let checked = match ssh_sign::check(&body.binds, &binding.allowed_hosts, &blob, &body.data) {
         Ok(c) => c,
-        Err(why) => return Err(ctx.refused(&row, why).await),
+        Err(why) => return Err(ctx.refused(&row, why, StatusCode::FORBIDDEN).await),
     };
-    let opened = state
+    let plain = state
         .gateway
         .keys
         .open(&row.id, &cred::seal_kind(&row.kind), &row.sealed)
-        .ok()
-        .and_then(|p| String::from_utf8(p.expose().to_vec()).ok())
-        .map(Secret::new);
-    let Some(pem) = opened else {
+        .ok();
+    let Some(pem) = plain
+        .as_ref()
+        .and_then(|p| std::str::from_utf8(p.expose()).ok())
+    else {
         let _ = gateway_store(state).mark_user_credential_needs_value(&row.id, &now());
         return Err(ctx
             .refuse(Some(&row), &row.name, "unreadable", StatusCode::NOT_FOUND)
             .await);
     };
-    let signature = match ssh_sign::sign(&pem, body.flags, &body.data) {
+    let allowed = state
+        .gateway
+        .ssh_ledger
+        .lock()
+        .unwrap()
+        .sign_allowed(session_id, &row.id);
+    if !allowed {
+        return Err(ctx
+            .refused(&row, Refusal::RateLimited, StatusCode::TOO_MANY_REQUESTS)
+            .await);
+    }
+    let signature = match ssh_sign::sign(pem, body.flags, &body.data) {
         Ok(s) => s,
-        Err(SignError::Refused(why)) => return Err(ctx.refused(&row, why).await),
+        Err(SignError::Refused(why)) => {
+            return Err(ctx.refused(&row, why, StatusCode::FORBIDDEN).await);
+        }
         Err(SignError::Unusable) => {
             return Err(ctx
                 .refuse(Some(&row), &row.name, "unusable", StatusCode::NOT_FOUND)

@@ -9,11 +9,9 @@
 //! for the last bound session id and this very key. A signature over
 //! anything else, or toward any other server, is refused.
 
-use rsa::signature::{SignatureEncoding, Signer, Verifier};
+use rsa::signature::{RandomizedSigner, SignatureEncoding, Signer, Verifier};
 use ssh_key::private::KeypairData;
 use ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
-
-use super::provider::Secret;
 
 pub const MAX_BINDS: usize = 16;
 pub const MAX_DATA_BYTES: usize = 16 * 1024;
@@ -40,6 +38,11 @@ pub enum Refusal {
     SessionMismatch,
     KeyMismatch,
     WeakAlgorithm,
+    /// The last bind is for a forwarded agent: Storm's keys are not forwarded.
+    Forwarded,
+    /// A second direct bind on one connection.
+    Rebind,
+    RateLimited,
 }
 
 impl Refusal {
@@ -52,6 +55,9 @@ impl Refusal {
             Self::SessionMismatch => "session_mismatch",
             Self::KeyMismatch => "key_mismatch",
             Self::WeakAlgorithm => "weak_algorithm",
+            Self::Forwarded => "forwarded",
+            Self::Rebind => "rebind",
+            Self::RateLimited => "rate_limited",
         }
     }
 }
@@ -133,6 +139,12 @@ pub fn check(
             return Err(Refusal::HostNotAllowed);
         }
     }
+    if last.is_forwarding {
+        return Err(Refusal::Forwarded);
+    }
+    if binds.iter().filter(|b| !b.is_forwarding).count() > 1 {
+        return Err(Refusal::Rebind);
+    }
     let userauth = parse_userauth(data).ok_or(Refusal::NotUserauth)?;
     if userauth.session_id != last.session_id {
         return Err(Refusal::SessionMismatch);
@@ -204,8 +216,8 @@ pub enum SignError {
 
 /// The signature blob (`string algorithm, string signature`) over `data`.
 /// An rsa key signs with SHA-256 or SHA-512 as the flags ask, never SHA-1.
-pub fn sign(pem: &Secret, flags: u32, data: &[u8]) -> Result<Vec<u8>, SignError> {
-    let key = PrivateKey::from_openssh(pem.expose()).map_err(|_| SignError::Unusable)?;
+pub fn sign(pem: &str, flags: u32, data: &[u8]) -> Result<Vec<u8>, SignError> {
+    let key = PrivateKey::from_openssh(pem).map_err(|_| SignError::Unusable)?;
     let signature = match key.key_data() {
         KeypairData::Rsa(pair) => {
             let wants_256 = flags & FLAG_RSA_SHA2_256 != 0;
@@ -215,13 +227,13 @@ pub fn sign(pem: &Secret, flags: u32, data: &[u8]) -> Result<Vec<u8>, SignError>
                 (true, false) => (
                     HashAlg::Sha256,
                     rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private)
-                        .try_sign(data)
+                        .try_sign_with_rng(&mut rsa::rand_core::OsRng, data)
                         .map(|s| s.to_vec()),
                 ),
                 (false, true) => (
                     HashAlg::Sha512,
                     rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private)
-                        .try_sign(data)
+                        .try_sign_with_rng(&mut rsa::rand_core::OsRng, data)
                         .map(|s| s.to_vec()),
                 ),
                 _ => return Err(SignError::Refused(Refusal::WeakAlgorithm)),
@@ -245,7 +257,11 @@ const LEDGER_MAX: usize = 4096;
 pub struct Ledger {
     refused: std::collections::HashMap<(String, String, &'static str), std::time::Instant>,
     used: std::collections::HashSet<(String, String, String)>,
+    signs: std::collections::HashMap<(String, String), (std::time::Instant, u32)>,
 }
+
+/// Signatures per (session, credential) per minute: a login takes a handful.
+pub const SIGNS_PER_MINUTE: u32 = 60;
 
 impl Ledger {
     pub fn refusal_is_new(
@@ -270,6 +286,27 @@ impl Ledger {
                 true
             }
         }
+    }
+
+    /// Counts one signature; `false` once the minute's allowance is spent.
+    pub fn sign_allowed(&mut self, session: &str, credential: &str) -> bool {
+        let now = std::time::Instant::now();
+        if self.signs.len() >= LEDGER_MAX {
+            self.signs
+                .retain(|_, (from, _)| now.duration_since(*from) < REFUSAL_EVERY);
+        }
+        if self.signs.len() >= LEDGER_MAX {
+            return false;
+        }
+        let entry = self
+            .signs
+            .entry((session.to_string(), credential.to_string()))
+            .or_insert((now, 0));
+        if now.duration_since(entry.0) >= REFUSAL_EVERY {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= SIGNS_PER_MINUTE
     }
 
     pub fn use_is_new(&mut self, session: &str, credential: &str, destination: &str) -> bool {
@@ -313,6 +350,7 @@ pub fn userauth_for(session_id: &[u8], user: &str, alg: &str, key_blob: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::provider::Secret;
 
     fn ed(seed: u8) -> PrivateKey {
         PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]))
@@ -349,24 +387,24 @@ mod tests {
         let data = userauth_for(&session, "git", "ssh-ed25519", &blob(&user));
         let checked = check(&binds, &[line(&host)], &blob(&user), &data).unwrap();
         assert_eq!(checked.destination, fingerprint(&blob(&host)));
-        let signature = sign(&secret, 0, &data).unwrap();
+        let signature = sign(secret.expose(), 0, &data).unwrap();
         Verifier::verify(user.public_key(), &data, &parse(&signature)).unwrap();
     }
 
     #[test]
     fn ecdsa_and_rsa_sign_and_verify() {
         let (secret, user) = pem("ec.key");
-        let sig = sign(&secret, 0, b"data").unwrap();
+        let sig = sign(secret.expose(), 0, b"data").unwrap();
         Verifier::verify(user.public_key(), b"data", &parse(&sig)).unwrap();
         let (secret, user) = pem("rsa.key");
         for (flag, hash) in [(2, HashAlg::Sha256), (4, HashAlg::Sha512)] {
-            let sig = parse(&sign(&secret, flag, b"data").unwrap());
+            let sig = parse(&sign(secret.expose(), flag, b"data").unwrap());
             assert_eq!(sig.algorithm(), Algorithm::Rsa { hash: Some(hash) });
             Verifier::verify(user.public_key(), b"data", &sig).unwrap();
         }
         for flags in [0, 1, 6, 8] {
             assert_eq!(
-                sign(&secret, flags, b"data"),
+                sign(secret.expose(), flags, b"data"),
                 Err(SignError::Refused(Refusal::WeakAlgorithm)),
                 "{flags}"
             );
@@ -477,10 +515,49 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_agent_and_a_second_direct_bind_are_refused() {
+        let host = ed(1);
+        let (_, user) = pem("ed.key");
+        let session = [6u8; 32];
+        let data = userauth_for(&session, "git", "ssh-ed25519", &blob(&user));
+        let allowed = [line(&host)];
+        let mut forwarded = bind_for(&host, &session);
+        forwarded.is_forwarding = true;
+        assert_eq!(
+            refusal(std::slice::from_ref(&forwarded), &allowed, &user, &data),
+            Refusal::Forwarded
+        );
+        let direct = bind_for(&host, &session);
+        check(
+            &[forwarded.clone(), direct.clone()],
+            &allowed,
+            &blob(&user),
+            &data,
+        )
+        .unwrap();
+        assert_eq!(
+            refusal(&[direct.clone(), direct], &allowed, &user, &data),
+            Refusal::Rebind
+        );
+    }
+
+    #[test]
+    fn signatures_are_limited_per_session_and_credential() {
+        let mut ledger = Ledger::default();
+        for _ in 0..SIGNS_PER_MINUTE {
+            assert!(ledger.sign_allowed("s", "c"));
+        }
+        assert!(!ledger.sign_allowed("s", "c"));
+        assert!(ledger.sign_allowed("s", "other"));
+        assert!(ledger.sign_allowed("other", "c"));
+    }
+
+    #[test]
     fn the_last_bind_names_the_session() {
         let host = ed(1);
         let (_, user) = pem("ed.key");
-        let first = bind_for(&host, &[1u8; 32]);
+        let mut first = bind_for(&host, &[1u8; 32]);
+        first.is_forwarding = true;
         let last = bind_for(&host, &[2u8; 32]);
         let data = userauth_for(&[1u8; 32], "git", "ssh-ed25519", &blob(&user));
         assert_eq!(
@@ -512,7 +589,7 @@ mod tests {
         let sha2 = Bind {
             hostkey: blob(&rsa_host),
             session_id: session.to_vec(),
-            signature: sign(&pem("rsa.key").0, 2, &session).unwrap(),
+            signature: sign(pem("rsa.key").0.expose(), 2, &session).unwrap(),
             is_forwarding: false,
         };
         let data = userauth_for(&session, "git", "ssh-ed25519", &blob(&user));
@@ -559,14 +636,10 @@ mod tests {
         /// The server's side of the agent protocol, as the runtime's agent
         /// speaks it: binds are kept per connection, and a sign request goes
         /// through `check` and `sign`.
-        fn serve(listener: UnixListener, pem: Secret, public: Vec<u8>, allowed: Vec<String>) {
+        fn serve(listener: UnixListener, pem: String, public: Vec<u8>, allowed: Vec<String>) {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
-                let (pem, public, allowed) = (
-                    Secret::new(pem.expose().to_string()),
-                    public.clone(),
-                    allowed.clone(),
-                );
+                let (pem, public, allowed) = (pem.clone(), public.clone(), allowed.clone());
                 std::thread::spawn(move || {
                     let mut binds = Vec::new();
                     while let Some(m) = frame(&mut stream) {
@@ -708,7 +781,7 @@ mod tests {
             )];
             let socket = dir.join("agent.sock");
             let listener = UnixListener::bind(&socket).unwrap();
-            std::thread::spawn(move || serve(listener, Secret::new(text), public, allowed));
+            std::thread::spawn(move || serve(listener, text, public, allowed));
             std::fs::write(
                 dir.join("known_hosts"),
                 format!("[127.0.0.1]:{port} {}", host_pub.trim()),
