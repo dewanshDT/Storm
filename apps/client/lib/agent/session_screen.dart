@@ -645,9 +645,11 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
               ),
               SizedBox(width: t.sp),
               if (!s.ended)
-                StormButton.outline(
+                StormButton(
                   key: const Key('end-session'),
                   label: 'End',
+                  kind: StormButtonKind.outline,
+                  color: t.text2,
                   onPressed: () => _askEnd(s),
                 )
               else ...[
@@ -1127,7 +1129,6 @@ class _PhoneHeader extends ConsumerWidget {
       key: const Key('session-header'),
       semanticLabel: '${s.displayName}, $meta, details',
       onTap: onTap,
-      minHitSize: 0,
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
@@ -1984,7 +1985,6 @@ class _DetailsState extends ConsumerState<SessionDetailsSheet> {
             for (final w in writes)
               Tappable(
                 semanticLabel: '${_wroteTitle(w)}, ${_wroteMeta(w)}',
-                minHitSize: 0,
                 onTap: w.note == null ? null : () => widget.onOpenNote(w.note!),
                 child: Hairline(
                   padding: EdgeInsets.symmetric(vertical: t.sp * 1.25),
@@ -2293,6 +2293,7 @@ class ImagePasteChip extends StatelessWidget {
           key: const Key('image-paste-chip'),
           label: label,
           mono: false,
+          wrap: true,
           color: error == null ? t.text2 : t.danger,
           fill: t.surface2,
           borderColor: error == null ? t.border : t.danger,
