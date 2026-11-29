@@ -21,6 +21,7 @@ pub mod crypto;
 pub mod oauth;
 pub mod provider;
 pub mod session;
+pub mod ssh_place;
 pub mod ssh_sign;
 pub mod store;
 pub mod upstream;

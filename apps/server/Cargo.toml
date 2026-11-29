@@ -126,6 +126,13 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
 walkdir = "2.5.0"
 zeroize = "1"
+# Hashed known_hosts entries (`|1|salt|hash`), HMAC-SHA1 by definition.
+hmac = "0.12.1"
+sha1 = "0.10.7"
+# The SSH client `secret place --ssh` writes with (decision 165-5): pure Rust
+# on tokio. Its own ssh-key and RustCrypto majors are separate from the ones
+# signing uses; `ring` is the backend reqwest already ships, not aws-lc.
+russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
 ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "std", "ecdsa", "encryption", "ed25519", "p256", "p384", "p521", "rsa"] }
 rsa = "0.9.10"
 

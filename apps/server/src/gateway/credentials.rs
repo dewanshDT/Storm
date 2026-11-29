@@ -1306,7 +1306,9 @@ pub fn use_hint(kind: Kind, name: &str, host_has_kind: bool) -> String {
     match kind {
         Kind::Ssh => "ssh/scp/git as usual — SSH_AUTH_SOCK is Storm's agent (agent forwarding (-A) is not supported)".into(),
         Kind::Http => format!("$STORM_CRED_{name} is a base URL that adds the credential"),
-        Kind::Secret => format!("storm-runtime secret run {name} -- <cmd>"),
+        Kind::Secret => format!(
+            "storm-runtime secret run {name} -- <cmd>; or place it on a host: storm-runtime secret place {name} --ssh user@host:/path --as VAR"
+        ),
     }
 }
 
@@ -2438,7 +2440,7 @@ mod tests {
         );
         assert_eq!(
             use_hint(Kind::Secret, "GH", true),
-            "storm-runtime secret run GH -- <cmd>"
+            "storm-runtime secret run GH -- <cmd>; or place it on a host: storm-runtime secret place GH --ssh user@host:/path --as VAR"
         );
         assert_eq!(use_hint(Kind::Secret, "GH", false), NOT_AVAILABLE);
         assert_eq!(

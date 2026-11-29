@@ -19,13 +19,13 @@ fn gen_path(session: &str) -> String {
     format!("/v1/runtime/sessions/{session}/credentials/secret")
 }
 
-async fn make(f: &SyncFixture, name: &str, scope: serde_json::Value) -> String {
+pub(super) async fn make(f: &SyncFixture, name: &str, scope: serde_json::Value) -> String {
     let (status, body) = cred_create(&f.app, &f.owner_bearer, cred_secret(name, scope)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     body["id"].as_str().unwrap().to_string()
 }
 
-async fn running_fixture(dir: &FsPath) -> (SyncFixture, String) {
+pub(super) async fn running_fixture(dir: &FsPath) -> (SyncFixture, String) {
     running_fixture_in(dir, serde_json::json!({"storm": "/w/a"})).await
 }
 
@@ -79,7 +79,7 @@ fn verified_post(
     req
 }
 
-async fn refusals(state: &Shared) -> Vec<String> {
+pub(super) async fn refusals(state: &Shared) -> Vec<String> {
     security_events(state)
         .await
         .into_iter()
