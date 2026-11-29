@@ -165,7 +165,7 @@ class _Column extends StatelessWidget {
             ),
 
             _Card(
-              label: 'v2 · multiline input · image thumbnail',
+              label: 'v2 · multiline input · masked input · image thumbnail',
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -174,6 +174,8 @@ class _Column extends StatelessWidget {
                     minLines: 3,
                     maxLines: 6,
                   ),
+                  SizedBox(height: t.gap),
+                  const _MaskedDemo(),
                   SizedBox(height: t.gap),
                   ImageThumbnail(
                     image: const AssetImage('assets/icon/storm_icon_full.png'),
@@ -267,6 +269,7 @@ class _Column extends StatelessWidget {
                       ChoiceOption('claude', 'Claude Code'),
                       ChoiceOption('opencode', 'OpenCode'),
                       ChoiceOption('shell', 'Shell'),
+                      ChoiceOption('prod', 'Prod (disabled)', enabled: false),
                     ],
                     selected: 'claude',
                     onSelected: (_) {},
@@ -744,4 +747,26 @@ class _Card extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A multiline field that hides what is pasted (a private key).
+class _MaskedDemo extends StatefulWidget {
+  const _MaskedDemo();
+
+  @override
+  State<_MaskedDemo> createState() => _MaskedDemoState();
+}
+
+class _MaskedDemoState extends State<_MaskedDemo> {
+  final _controller = MaskedTextController(text: 'line one\nline two');
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      StormInput(controller: _controller, minLines: 3, maxLines: 5);
 }

@@ -381,14 +381,9 @@ class _CredentialTile extends StatelessWidget {
             '${c.ssh!.allowedHosts.length == 1 ? 'host' : 'hosts'}',
       if (c.sets.isNotEmpty) 'In ${c.sets.join(', ')}',
     ];
-    return Container(
+    return Padding(
       key: Key('credential-${c.id}'),
-      padding: EdgeInsets.symmetric(vertical: t.sp * 1.5),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: t.border, width: t.bw),
-        ),
-      ),
+      padding: EdgeInsets.only(top: t.sp * 1.5),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -455,6 +450,8 @@ class _CredentialTile extends StatelessWidget {
               ),
             ],
           ),
+          SizedBox(height: t.sp * 1.5),
+          const SettingsDivider(),
         ],
       ),
     );

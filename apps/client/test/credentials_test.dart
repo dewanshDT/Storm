@@ -378,6 +378,31 @@ void main() {
       await c.read(credentialsSummaryProvider.future);
       expect(c.read(credentialsAttentionProvider), isTrue);
     });
+
+    test('no provider holds a submitted value afterwards', () async {
+      final (client, _) = server();
+      final c = ProviderContainer(
+        overrides: [
+          credentialsApiFactoryProvider.overrideWithValue(() => apiFor(client)),
+        ],
+      );
+      addTearDown(c.dispose);
+      final api = c.read(credentialsApiFactoryProvider)!();
+      await api.create(
+        name: 'X',
+        kind: 'secret',
+        scope: const CredentialScope.global(),
+        value: const CredentialValue.text(canary),
+      );
+      final list = await c.read(credentialsSummaryProvider.future);
+      for (final cred in list!.credentials) {
+        expect(
+          '${cred.name} ${cred.description} ${cred.fingerprint} ${cred.publicKey}',
+          isNot(contains(canary)),
+        );
+      }
+      expect(c.read(credentialsAttentionProvider), isFalse);
+    });
   });
 
   group('the Credentials page', () {
