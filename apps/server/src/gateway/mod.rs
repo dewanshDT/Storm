@@ -21,6 +21,7 @@ pub mod crypto;
 pub mod oauth;
 pub mod provider;
 pub mod session;
+pub mod ssh_sign;
 pub mod store;
 pub mod upstream;
 
@@ -57,6 +58,8 @@ pub struct Gateway {
     pub provider_unreadable: Mutex<Vec<String>>,
     /// The same for the user's own credentials (decision 165).
     pub credentials_unreadable: Mutex<Vec<credentials::Unreadable>>,
+    /// What ssh signing has already audited (decision 165-3), in memory.
+    pub ssh_ledger: Mutex<ssh_sign::Ledger>,
 }
 
 /// An RFC 3339 instant `secs` from now, in the same format as
@@ -137,6 +140,7 @@ impl Gateway {
             refresh_locks: Mutex::new(std::collections::HashMap::new()),
             provider_unreadable: Mutex::new(provider_unreadable),
             credentials_unreadable: Mutex::new(credentials_unreadable),
+            ssh_ledger: Mutex::new(ssh_sign::Ledger::default()),
         })
     }
 

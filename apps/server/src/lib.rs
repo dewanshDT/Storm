@@ -1219,6 +1219,7 @@ async fn run_serve(args: ServeArgs, diag_ring: storm_diag::Ring) -> Result<()> {
         crate::gateway::Gateway::open(&state_dir, &crate::index::now_rfc3339())
             .context("opening the MCP gateway's store")?,
     );
+    crate::ops::ssh_agent::wire_scope(&agent, &gateway);
     if args.gateway_allow_http_upstreams {
         gateway.set_allow_http_upstreams(true);
         tracing::warn!(

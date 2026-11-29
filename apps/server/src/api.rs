@@ -421,6 +421,18 @@ pub fn router(state: Shared, mcp: crate::mcp::McpOptions) -> Router {
             "/v1/runtime/sessions/{id}/provider-credential",
             get(runtime_provider_credential),
         )
+        // Decision 165-3: a session's ssh-agent. The public keys in scope,
+        // and a signature the server makes after checking the connection.
+        .route(
+            "/v1/runtime/sessions/{id}/credentials/ssh/keys",
+            get(runtime_ssh_keys),
+        )
+        .route(
+            "/v1/runtime/sessions/{id}/credentials/ssh/sign",
+            post(runtime_ssh_sign).layer(axum::extract::DefaultBodyLimit::max(
+                crate::ops::ssh_agent::BODY_LIMIT,
+            )),
+        )
         // Agent installs (decision 133): a job's progress, and a host's own
         // automatic update (133-5).
         .route("/v1/runtime/agents/jobs", post(runtime_start_agent_job))
@@ -2760,6 +2772,34 @@ async fn runtime_provider_credential(
         .into_response())
 }
 
+async fn runtime_ssh_keys(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let keys = crate::ops::ssh_agent::keys(&state, &auth.host, &id).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(keys),
+    )
+        .into_response())
+}
+
+async fn runtime_ssh_sign(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let body = crate::ops::ssh_agent::SignBody::parse(&body)?;
+    let signed = crate::ops::ssh_agent::sign(&state, &auth.host, &id, body).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(signed),
+    )
+        .into_response())
+}
+
 #[derive(Deserialize)]
 struct StagedReport {
     #[serde(default)]
@@ -4876,6 +4916,7 @@ pub(crate) mod tests {
         let agent = Arc::new(crate::agent::AgentManager::open(&state_dir).unwrap());
         let gateway =
             Arc::new(crate::gateway::Gateway::open(&state_dir, "2026-10-05T00:00:00Z").unwrap());
+        crate::ops::ssh_agent::wire_scope(&agent, &gateway);
         let host_names = auth_db.host_names().unwrap();
         let feedback = crate::feedback::Feedback::open(&state_dir).unwrap();
         let vapid = Arc::new(crate::push::vapid::load_or_create(&mut auth_db, &state_dir).unwrap());
@@ -24630,5 +24671,418 @@ pub(crate) mod tests {
                 .iter()
                 .any(|(k, _)| k == "credential_set_changed")
         );
+    }
+
+    // ---- Decision 165-3: ssh signing --------------------------------------
+
+    const RSA_KEY: &str = include_str!("../testdata/ssh/rsa.key");
+    const RSA_PUB: &str = include_str!("../testdata/ssh/rsa.pub");
+
+    fn ssh_host_key(seed: u8) -> ssh_key::PrivateKey {
+        ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]))
+    }
+
+    fn known_host(key: &ssh_key::PrivateKey) -> String {
+        format!("git.test {}", key.public_key().to_openssh().unwrap())
+    }
+
+    fn public_blob(line: &str) -> Vec<u8> {
+        ssh_key::PublicKey::from_openssh(line.trim())
+            .unwrap()
+            .to_bytes()
+            .unwrap()
+    }
+
+    fn sign_body(
+        key: &str,
+        data: &[u8],
+        flags: u32,
+        binds: &[crate::gateway::ssh_sign::Bind],
+    ) -> serde_json::Value {
+        let b64 = |b: &[u8]| data_encoding::BASE64.encode(b);
+        serde_json::json!({
+            "key": key, "data": b64(data), "flags": flags,
+            "binds": binds.iter().map(|b| serde_json::json!({
+                "hostkey": b64(&b.hostkey), "session_id": b64(&b.session_id),
+                "signature": b64(&b.signature), "is_forwarding": b.is_forwarding,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    struct SshFixture {
+        f: SyncFixture,
+        session: String,
+        host_key: ssh_key::PrivateKey,
+        start: serde_json::Value,
+    }
+
+    impl SshFixture {
+        async fn sign(&self, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            send(
+                &self.f.app,
+                post_json_with_auth(
+                    &format!("/v1/runtime/sessions/{}/credentials/ssh/sign", self.session),
+                    body,
+                    &self.f.host_bearer,
+                ),
+            )
+            .await
+        }
+
+        fn data(&self, session_id: &[u8], line: &str) -> Vec<u8> {
+            crate::gateway::ssh_sign::userauth_for(
+                session_id,
+                "git",
+                "ssh-ed25519",
+                &public_blob(line),
+            )
+        }
+
+        fn bind(&self, session_id: &[u8]) -> crate::gateway::ssh_sign::Bind {
+            crate::gateway::ssh_sign::bind_for(&self.host_key, session_id)
+        }
+    }
+
+    async fn ssh_fixture(dir: &FsPath, cap: bool) -> SshFixture {
+        let mut f = sync_fixture(dir, false).await;
+        if cap {
+            let mut caps = sync_caps(false);
+            caps["credentials"] = serde_json::json!(["ssh"]);
+            f.state
+                .agent
+                .hello(&f.host, serde_json::from_value(caps).unwrap())
+                .unwrap();
+        }
+        let host_key = ssh_host_key(1);
+        let (status, created) = cred_create(
+            &f.app,
+            &f.owner_bearer,
+            serde_json::json!({"name": "DEPLOY_KEY", "kind": "ssh",
+                "scope": {"kind": "global"}, "value": SSH_KEY,
+                "ssh": {"allowed_hosts": [known_host(&host_key)]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let launched = f.launch("claude-code").await;
+        let session = launched["id"].as_str().unwrap().to_string();
+        let start = f.start();
+        f.report(&session, "running").await;
+        SshFixture {
+            f,
+            session,
+            host_key,
+            start,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_names_ssh_only_for_a_host_that_can_serve_it_with_a_key_in_scope() {
+        let dir = tempdir::TempDir::new("storm-ssh-start").unwrap();
+        let on = ssh_fixture(dir.path(), true).await;
+        assert_eq!(on.start["credentials"], serde_json::json!({"ssh": true}));
+
+        let dir = tempdir::TempDir::new("storm-ssh-old-host").unwrap();
+        let old = ssh_fixture(dir.path(), false).await;
+        assert!(old.start.get("credentials").is_none(), "{}", old.start);
+
+        let dir = tempdir::TempDir::new("storm-ssh-no-key").unwrap();
+        let mut f = sync_fixture(dir.path(), false).await;
+        let mut caps = sync_caps(false);
+        caps["credentials"] = serde_json::json!(["ssh"]);
+        f.state
+            .agent
+            .hello(&f.host, serde_json::from_value(caps).unwrap())
+            .unwrap();
+        cred_create(
+            &f.app,
+            &f.owner_bearer,
+            cred_secret("ONLY_SECRET", serde_json::json!({"kind": "global"})),
+        )
+        .await;
+        f.launch("claude-code").await;
+        assert!(f.start().get("credentials").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_server_signs_a_real_login_and_only_a_real_login() {
+        use crate::gateway::ssh_sign::{Bind, Refusal};
+        use rsa::signature::Verifier;
+        let dir = tempdir::TempDir::new("storm-ssh-sign").unwrap();
+        let x = ssh_fixture(dir.path(), true).await;
+
+        let keys_path = format!("/v1/runtime/sessions/{}/credentials/ssh/keys", x.session);
+        let response =
+            x.f.app
+                .clone()
+                .oneshot(get_with_auth(&keys_path, &x.f.host_bearer))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let keys: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(keys["keys"][0]["name"], "DEPLOY_KEY");
+        assert_eq!(
+            keys["keys"][0]["public_key"].as_str().unwrap().trim(),
+            SSH_PUB.trim()
+        );
+        assert!(!keys.to_string().contains("PRIVATE"));
+
+        let session_id = [7u8; 32];
+        let binds = [x.bind(&session_id)];
+        let data = x.data(&session_id, SSH_PUB);
+        let (status, signed) = x.sign(sign_body("DEPLOY_KEY", &data, 0, &binds)).await;
+        assert_eq!(status, StatusCode::OK, "{signed}");
+        let wire = data_encoding::BASE64
+            .decode(signed["signature"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let signature = ssh_key::Signature::try_from(wire.as_slice()).unwrap();
+        let public = ssh_key::PublicKey::from_openssh(SSH_PUB.trim()).unwrap();
+        Verifier::verify(&public, &data, &signature).unwrap();
+        let (_, again) = x.sign(sign_body("DEPLOY_KEY", &data, 0, &binds)).await;
+        assert!(again["signature"].is_string());
+
+        let refused = |why: Refusal| why.code();
+        let cases: Vec<(&str, serde_json::Value, StatusCode, &str)> = vec![
+            (
+                "no bind",
+                sign_body("DEPLOY_KEY", &data, 0, &[]),
+                StatusCode::FORBIDDEN,
+                refused(Refusal::NoBind),
+            ),
+            (
+                "forged bind",
+                sign_body(
+                    "DEPLOY_KEY",
+                    &data,
+                    0,
+                    &[Bind {
+                        session_id: vec![9u8; 32],
+                        ..x.bind(&session_id)
+                    }],
+                ),
+                StatusCode::FORBIDDEN,
+                refused(Refusal::BadBind),
+            ),
+            (
+                "another host",
+                sign_body(
+                    "DEPLOY_KEY",
+                    &data,
+                    0,
+                    &[crate::gateway::ssh_sign::bind_for(
+                        &ssh_host_key(2),
+                        &session_id,
+                    )],
+                ),
+                StatusCode::FORBIDDEN,
+                refused(Refusal::HostNotAllowed),
+            ),
+            (
+                "not a userauth",
+                sign_body("DEPLOY_KEY", b"anything else", 0, &binds),
+                StatusCode::FORBIDDEN,
+                refused(Refusal::NotUserauth),
+            ),
+            (
+                "another session",
+                sign_body("DEPLOY_KEY", &x.data(&[8u8; 32], SSH_PUB), 0, &binds),
+                StatusCode::FORBIDDEN,
+                refused(Refusal::SessionMismatch),
+            ),
+            (
+                "another key",
+                sign_body("DEPLOY_KEY", &x.data(&session_id, RSA_PUB), 0, &binds),
+                StatusCode::FORBIDDEN,
+                refused(Refusal::KeyMismatch),
+            ),
+            (
+                "no such key",
+                sign_body("NOT_A_KEY", &data, 0, &binds),
+                StatusCode::NOT_FOUND,
+                "out_of_scope",
+            ),
+        ];
+        for (what, body, want, reason) in cases {
+            let (status, answer) = x.sign(body.clone()).await;
+            assert_eq!(
+                (status, answer["error"].as_str()),
+                (want, Some(reason)),
+                "{what}"
+            );
+            x.sign(body).await;
+        }
+
+        let events = security_events(&x.f.state).await;
+        let refused_rows: Vec<&String> = events
+            .iter()
+            .filter(|(k, _)| k == "credential_refused")
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(
+            refused_rows.len(),
+            7,
+            "one row per reason a minute, however often it repeats: {refused_rows:?}"
+        );
+        for reason in [
+            "no_bind",
+            "bad_bind",
+            "host_not_allowed",
+            "not_userauth",
+            "session_mismatch",
+            "key_mismatch",
+            "out_of_scope",
+        ] {
+            assert!(
+                refused_rows.iter().any(|d| d.contains(reason)),
+                "{reason}: {refused_rows:?}"
+            );
+        }
+        let used: Vec<&String> = events
+            .iter()
+            .filter(|(k, _)| k == "credential_used")
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(used.len(), 1, "once per destination: {used:?}");
+        let used: serde_json::Value = serde_json::from_str(used[0]).unwrap();
+        assert_eq!(used["name"], "DEPLOY_KEY");
+        assert_eq!(used["session"], x.session.as_str());
+        assert_eq!(
+            used["destination"],
+            crate::gateway::ssh_sign::fingerprint(&x.host_key.public_key().to_bytes().unwrap())
+        );
+
+        let everything = format!("{events:?}");
+        let b64 = |b: &[u8]| data_encoding::BASE64.encode(b);
+        for secret in [
+            "BEGIN OPENSSH PRIVATE KEY".to_string(),
+            b64(&wire),
+            b64(&data),
+            signed["signature"].as_str().unwrap().to_string(),
+        ] {
+            assert!(!everything.contains(&secret), "an audit row holds {secret}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rsa_signs_with_sha2_only_and_a_session_must_be_running_and_in_scope() {
+        use crate::gateway::ssh_sign::userauth_for;
+        use rsa::signature::Verifier;
+        let dir = tempdir::TempDir::new("storm-ssh-rsa").unwrap();
+        let x = ssh_fixture(dir.path(), true).await;
+        let (status, created) = cred_create(
+            &x.f.app,
+            &x.f.owner_bearer,
+            serde_json::json!({"name": "RSA_KEY", "kind": "ssh",
+                "scope": {"kind": "global"}, "value": RSA_KEY,
+                "ssh": {"allowed_hosts": [known_host(&x.host_key)]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let session_id = [3u8; 32];
+        let binds = [x.bind(&session_id)];
+        let data = userauth_for(&session_id, "git", "rsa-sha2-512", &public_blob(RSA_PUB));
+        let public = ssh_key::PublicKey::from_openssh(RSA_PUB.trim()).unwrap();
+        for (flags, hash) in [(2, ssh_key::HashAlg::Sha256), (4, ssh_key::HashAlg::Sha512)] {
+            let (status, signed) = x.sign(sign_body("RSA_KEY", &data, flags, &binds)).await;
+            assert_eq!(status, StatusCode::OK, "{signed}");
+            let wire = data_encoding::BASE64
+                .decode(signed["signature"].as_str().unwrap().as_bytes())
+                .unwrap();
+            let signature = ssh_key::Signature::try_from(wire.as_slice()).unwrap();
+            assert_eq!(
+                signature.algorithm(),
+                ssh_key::Algorithm::Rsa { hash: Some(hash) }
+            );
+            Verifier::verify(&public, &data, &signature).unwrap();
+        }
+        let (status, refused) = x.sign(sign_body("RSA_KEY", &data, 0, &binds)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(refused["error"], "weak_algorithm");
+
+        let (_, listed) = send(&x.f.app, get_with_auth(CREDS, &x.f.owner_bearer)).await;
+        let id = |name: &str| {
+            listed["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (status, _) = send(
+            &x.f.app,
+            patch_json_with_auth(
+                &format!("{CREDS}/{}", id("RSA_KEY")),
+                serde_json::json!({"scope": {"kind": "hosts", "hosts": ["hst_elsewhere"]}}),
+                &x.f.owner_bearer,
+            ),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "an unknown host is refused");
+        let (status, _) = send(
+            &x.f.app,
+            patch_json_with_auth(
+                &format!("{CREDS}/{}", id("RSA_KEY")),
+                serde_json::json!({"scope": {"kind": "workspaces", "workspaces": ["/nowhere"]}}),
+                &x.f.owner_bearer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, refused) = x.sign(sign_body("RSA_KEY", &data, 2, &binds)).await;
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("out_of_scope"))
+        );
+        let keys_path = format!("/v1/runtime/sessions/{}/credentials/ssh/keys", x.session);
+        let (_, keys) = send(&x.f.app, get_with_auth(&keys_path, &x.f.host_bearer)).await;
+        let names: Vec<&str> = keys["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["DEPLOY_KEY"], "an out-of-scope key is not offered");
+
+        x.f.report(&x.session, "completed").await;
+        let ok = sign_body("DEPLOY_KEY", &x.data(&session_id, SSH_PUB), 0, &binds);
+        let (status, ended) = x.sign(ok).await;
+        assert_eq!(
+            (status, ended["error"].as_str()),
+            (StatusCode::CONFLICT, Some("not_running"))
+        );
+        let (status, _) = send(&x.f.app, get_with_auth(&keys_path, &x.f.host_bearer)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn another_host_or_tier_cannot_reach_a_sessions_ssh_routes() {
+        let dir = tempdir::TempDir::new("storm-ssh-tiers").unwrap();
+        let x = ssh_fixture(dir.path(), true).await;
+        let (_, other_token) = enroll_a_host(&x.f.app, &x.f.owner_bearer).await;
+        let other = format!("Bearer {other_token}");
+        let keys_path = format!("/v1/runtime/sessions/{}/credentials/ssh/keys", x.session);
+        let (status, _) = send(&x.f.app, get_with_auth(&keys_path, &other)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(&x.f.app, get_with_auth(&keys_path, &x.f.owner_bearer)).await;
+        assert!(
+            !status.is_success(),
+            "the owner's session token is not a host's"
+        );
+        let body = sign_body("DEPLOY_KEY", b"x", 0, &[]);
+        let sign_path = format!("/v1/runtime/sessions/{}/credentials/ssh/sign", x.session);
+        let (status, _) = send(&x.f.app, post_json_with_auth(&sign_path, body, &other)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = send(
+            &x.f.app,
+            post_json_with_auth(&sign_path, serde_json::json!({"key": 1}), &x.f.host_bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

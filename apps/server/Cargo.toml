@@ -126,7 +126,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
 walkdir = "2.5.0"
 zeroize = "1"
-ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "std", "ecdsa", "encryption"] }
+ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "std", "ecdsa", "encryption", "ed25519", "p256", "p384", "p521", "rsa"] }
+rsa = "0.9.10"
 
 [dev-dependencies]
 tempdir = "0.3.7"

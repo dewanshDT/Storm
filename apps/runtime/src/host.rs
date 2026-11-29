@@ -98,6 +98,145 @@ const START_DEADLINE: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// The server's side of a session's ssh-agent: its keys, and its signatures.
+#[cfg(unix)]
+struct SshBackend {
+    host: Arc<Host>,
+    session: String,
+}
+
+#[cfg(unix)]
+const SSH_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const SSH_BODY_MAX: usize = 64 * 1024;
+
+#[cfg(unix)]
+impl SshBackend {
+    async fn answer(response: reqwest::Response) -> Result<Vec<u8>, String> {
+        let ok = response.status().is_success();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| "unreachable".to_string())?;
+        if body.len() > SSH_BODY_MAX {
+            return Err("bad_response".into());
+        }
+        if ok {
+            return Ok(body.to_vec());
+        }
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string))
+            .filter(|c| {
+                (1..=64).contains(&c.len())
+                    && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            });
+        Err(code.unwrap_or_else(|| "refused".into()))
+    }
+}
+
+#[cfg(unix)]
+impl crate::ssh_agent::Backend for SshBackend {
+    fn keys(&self) -> crate::ssh_agent::BoxFuture<'_, Result<Vec<crate::ssh_agent::Key>, String>> {
+        Box::pin(async move {
+            #[derive(Deserialize)]
+            struct Keys {
+                keys: Vec<Named>,
+            }
+            #[derive(Deserialize)]
+            struct Named {
+                name: String,
+                public_key: String,
+            }
+            let token = self
+                .host
+                .token
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "no_token".to_string())?;
+            let response = self
+                .host
+                .client
+                .http()
+                .get(format!(
+                    "{}/v1/runtime/sessions/{}/credentials/ssh/keys",
+                    self.host.client.base(),
+                    self.session
+                ))
+                .bearer_auth(token)
+                .timeout(SSH_TIMEOUT)
+                .send()
+                .await
+                .map_err(|_| "unreachable".to_string())?;
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                self.host.reauth.notify_one();
+            }
+            let body = Self::answer(response).await?;
+            let keys: Keys =
+                serde_json::from_slice(&body).map_err(|_| "bad_response".to_string())?;
+            Ok(keys
+                .keys
+                .into_iter()
+                .filter_map(|k| {
+                    Some(crate::ssh_agent::Key {
+                        blob: crate::ssh_agent::blob_of_line(&k.public_key)?,
+                        name: k.name,
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn sign<'a>(
+        &'a self,
+        key: &'a crate::ssh_agent::Key,
+        data: &'a [u8],
+        flags: u32,
+        binds: &'a [crate::ssh_agent::Bind],
+    ) -> crate::ssh_agent::BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            use data_encoding::BASE64 as B64;
+            let body = json!({
+                "key": key.name,
+                "data": B64.encode(data),
+                "flags": flags,
+                "binds": binds.iter().map(|b| json!({
+                    "hostkey": B64.encode(&b.hostkey),
+                    "session_id": B64.encode(&b.session_id),
+                    "signature": B64.encode(&b.signature),
+                    "is_forwarding": b.is_forwarding,
+                })).collect::<Vec<_>>(),
+            });
+            let response = self
+                .host
+                .post_for_response(
+                    &format!("/v1/runtime/sessions/{}/credentials/ssh/sign", self.session),
+                    &body,
+                    Some(SSH_TIMEOUT),
+                )
+                .await
+                .map_err(|_| "unreachable".to_string())?;
+            let body = Self::answer(response).await?;
+            #[derive(Deserialize)]
+            struct Signed {
+                signature: String,
+            }
+            let signed: Signed =
+                serde_json::from_slice(&body).map_err(|_| "bad_response".to_string())?;
+            B64.decode(signed.signature.as_bytes())
+                .map_err(|_| "bad_response".to_string())
+        })
+    }
+}
+
+/// The credential kinds a `start` says this session may use (decision 165).
+#[derive(Debug, Default, Deserialize)]
+pub struct StartCredentials {
+    #[serde(default)]
+    pub ssh: bool,
+}
+
 /// A command from the server (freeze §11.5).
 // One lives per message, briefly: boxing `Start` would buy nothing.
 #[allow(clippy::large_enum_variant)]
@@ -161,6 +300,10 @@ pub enum Command {
         /// session's environment. Absent or unknown sets nothing.
         #[serde(default)]
         terminal_brightness: Option<String>,
+        /// What the server found in scope for this session (decision 165):
+        /// absent from an old server, which leaves the environment alone.
+        #[serde(default)]
+        credentials: Option<StartCredentials>,
     },
     #[serde(rename = "end")]
     End { session: String },
@@ -817,6 +960,9 @@ pub struct Host {
     isolation_status: Arc<crate::isolation::Status>,
     /// Each isolated session's own bridge socket's accept loop (136i).
     session_sockets: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Each session's own ssh-agent's accept loop (decision 165-3).
+    #[cfg(unix)]
+    ssh_agents: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// Each live spawned child's own workspace directory (137-1), reported
     /// in `workspace_paths` under the name its record has (137-2).
     child_paths: Mutex<HashMap<String, PathBuf>>,
@@ -926,6 +1072,8 @@ impl Host {
             leaders: Mutex::new(HashMap::new()),
             isolation_status,
             session_sockets: Mutex::new(HashMap::new()),
+            #[cfg(unix)]
+            ssh_agents: Mutex::new(HashMap::new()),
             child_paths: Mutex::new(HashMap::new()),
             refusals_reported: Mutex::new((Instant::now(), 0)),
             #[cfg(test)]
@@ -1079,6 +1227,12 @@ impl Host {
                 "isolation": self.config.isolation.as_str(),
             },
         });
+        // It serves a session its own ssh-agent whose keys the server holds
+        // (decision 165-3). Unix only: no capability is said elsewhere.
+        #[cfg(unix)]
+        {
+            caps["credentials"] = json!([crate::credential::SSH]);
+        }
         // It carries `child.workspace` to the helper (decision 137-3). Only
         // an isolated host has child workspaces; every other host's bytes
         // are unchanged.
@@ -2012,6 +2166,7 @@ impl Host {
                 cwd,
                 typed_input,
                 terminal_brightness,
+                credentials,
             } => {
                 self.start(
                     session,
@@ -2031,6 +2186,7 @@ impl Host {
                         cwd,
                         typed_input,
                         terminal_brightness,
+                        credentials,
                     ),
                 )
                 .await
@@ -2204,12 +2360,13 @@ impl Host {
         provider_credential: Option<String>,
         model: Option<String>,
         child_of: Option<String>,
-        (permission_mode, spawn, cwd, typed_input, terminal_brightness): (
+        (permission_mode, spawn, cwd, typed_input, terminal_brightness, credentials): (
             Option<String>,
             bool,
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<StartCredentials>,
         ),
     ) {
         if !self.start_wanted(&id).await {
@@ -2559,6 +2716,10 @@ impl Host {
             launch
                 .secret_env
                 .push((crate::credential::TOKEN_ENV.into(), token));
+        }
+        #[cfg(unix)]
+        if credentials.as_ref().is_some_and(|c| c.ssh) {
+            self.clone().ssh_agent(&id, &mut launch, isolated);
         }
         launch.child_of = child_of.clone();
         if isolated {
@@ -3240,6 +3401,54 @@ impl Host {
         Ok(extras)
     }
 
+    /// The session's own ssh-agent (decision 165-3): `SSH_AUTH_SOCK` in its
+    /// environment, proxying to this account's agent when it has one. A
+    /// failure is logged and the session starts without it, on the
+    /// environment it would have had.
+    #[cfg(unix)]
+    fn ssh_agent(
+        self: Arc<Self>,
+        session: &str,
+        launch: &mut crate::provider::LaunchExtras,
+        isolated: bool,
+    ) {
+        let dir = crate::mcp::session_dir(&self.state_dir, session);
+        let (listener, path) = match crate::ssh_agent::bind(&dir, isolated) {
+            Ok(bound) => bound,
+            Err(e) => {
+                tracing::warn!(session, error = %e, "could not bind the ssh agent's socket");
+                return;
+            }
+        };
+        let upstream = if isolated {
+            None
+        } else {
+            launch
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "SSH_AUTH_SOCK")
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var_os("SSH_AUTH_SOCK"))
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty() && *p != path)
+        };
+        launch.env.retain(|(k, _)| k != "SSH_AUTH_SOCK");
+        launch
+            .env
+            .push(("SSH_AUTH_SOCK".into(), path.clone().into_os_string()));
+        launch.env_remove.retain(|k| k != "SSH_AUTH_SOCK");
+        let backend = Arc::new(SshBackend {
+            host: self.clone(),
+            session: session.to_string(),
+        });
+        let task = tokio::spawn(crate::ssh_agent::Agent::new(backend, upstream).serve(listener));
+        self.ssh_agents
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), task.abort_handle());
+    }
+
     /// A synced session's settings pins and its token, pulled for this one
     /// launch while the session is `starting` (AM71).
     async fn synced_login(
@@ -3355,6 +3564,10 @@ impl Host {
 
     fn forget_mcp(&self, session: &str) {
         if let Some(task) = self.session_sockets.lock().unwrap().remove(session) {
+            task.abort();
+        }
+        #[cfg(unix)]
+        if let Some(task) = self.ssh_agents.lock().unwrap().remove(session) {
             task.abort();
         }
         self.child_paths.lock().unwrap().remove(session);
@@ -4551,6 +4764,7 @@ mod tests {
                 context: false,
                 resume: None,
                 provider_credential: None,
+                credentials: None,
                 model: None,
                 permission_mode: None,
                 spawn: false,
@@ -4652,6 +4866,7 @@ mod tests {
             context: false,
             resume: None,
             provider_credential: None,
+            credentials: None,
             model: None,
             permission_mode: None,
             spawn: false,
@@ -4875,6 +5090,7 @@ mod tests {
             context,
             resume: resume.map(str::to_string),
             provider_credential: None,
+            credentials: None,
             model: None,
             permission_mode: None,
             spawn: false,
@@ -6637,6 +6853,7 @@ echo '[{"id":"slack@m","enabled":true,"installPath":"/nowhere","version":"1.0.0"
                 context: false,
                 resume: None,
                 provider_credential: None,
+                credentials: None,
                 model: None,
                 permission_mode: None,
                 spawn: false,
@@ -6734,6 +6951,7 @@ echo '[{"id":"slack@m","enabled":true,"installPath":"/nowhere","version":"1.0.0"
                 context: false,
                 resume: None,
                 provider_credential: None,
+                credentials: None,
                 model: None,
                 permission_mode: None,
                 spawn: false,
@@ -6860,6 +7078,7 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
                 context: false,
                 resume: None,
                 provider_credential: None,
+                credentials: None,
                 model: None,
                 permission_mode: None,
                 spawn: false,
@@ -8236,6 +8455,7 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
             context: false,
             resume: None,
             provider_credential: None,
+            credentials: None,
             model: None,
             permission_mode: None,
             spawn: false,
@@ -8572,6 +8792,7 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
             cwd: None,
             typed_input: None,
             terminal_brightness: None,
+            credentials: None,
         }
     }
 
@@ -8708,6 +8929,75 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
             serde_json::from_str(&std::fs::read_to_string(lines[at + 1]).unwrap()).unwrap();
         assert!(settings.get("env").is_none() && settings.get("apiKeyHelper").is_none());
         host.shutdown(Duration::from_millis(200)).await;
+    }
+
+    /// 165-3: a start that says the session has ssh credentials gets its own
+    /// agent socket and `SSH_AUTH_SOCK`; an older server's start changes
+    /// nothing, and the socket goes with the session.
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg(unix)]
+    async fn an_ssh_start_gets_its_own_agent_socket_and_an_old_start_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let (host, _seen, state, roots) = synced_host(&[]).await;
+        assert_eq!(host.capabilities()["credentials"], json!(["ssh"]));
+        let mut asked = synced_start("ags_SSH", "claude-code", None);
+        if let Command::Start { credentials, .. } = &mut asked {
+            *credentials = Some(StartCredentials { ssh: true });
+        }
+        host.clone().handle(asked).await;
+        host.clone()
+            .handle(synced_start("ags_NOSSH", "claude-code", None))
+            .await;
+        for id in ["ags_SSH", "ags_NOSSH"] {
+            wait_for("the CLI's env", || {
+                recorded(roots.path(), "env", id).is_some()
+            })
+            .await;
+        }
+        let socket = crate::mcp::session_dir(state.path(), "ags_SSH").join("ssh-agent.sock");
+        let env = recorded(roots.path(), "env", "ags_SSH").unwrap();
+        assert!(
+            env.lines()
+                .any(|l| l == format!("SSH_AUTH_SOCK={}", socket.display())),
+            "{env}"
+        );
+        assert_eq!(
+            std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let env = recorded(roots.path(), "env", "ags_NOSSH").unwrap();
+        assert!(!env.contains("ssh-agent.sock"), "{env}");
+        assert!(
+            !crate::mcp::session_dir(state.path(), "ags_NOSSH")
+                .join("ssh-agent.sock")
+                .exists()
+        );
+        host.forget_mcp("ags_SSH");
+        assert!(!socket.exists());
+        assert!(host.ssh_agents.lock().unwrap().is_empty());
+        host.shutdown(Duration::from_millis(200)).await;
+    }
+
+    #[test]
+    fn a_start_names_its_credentials_or_nothing() {
+        let parse = |extra: serde_json::Value| -> Command {
+            let mut v = json!({"type": "start", "session": "ags_X", "workspace": "w",
+                "provider": "shell", "terminal": {"cols": 80, "rows": 24}});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        let ssh = |c: Command| match c {
+            Command::Start { credentials, .. } => credentials.map(|c| c.ssh),
+            _ => unreachable!(),
+        };
+        assert_eq!(ssh(parse(json!({}))), None);
+        assert_eq!(
+            ssh(parse(json!({"credentials": {"ssh": true}}))),
+            Some(true)
+        );
+        assert_eq!(ssh(parse(json!({"credentials": {}}))), Some(false));
     }
 
     /// 145a: a start from an older server still carrying `spawn_asks`
@@ -9252,6 +9542,7 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
             env.command,
             Command::Start {
                 provider_credential: None,
+                credentials: None,
                 ..
             }
         ));

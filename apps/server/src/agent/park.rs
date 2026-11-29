@@ -168,6 +168,12 @@ impl AgentManager {
             // Its own kept conversation: the same session, resumed.
             resumed_from: Some(r.id.clone()),
             child_of: Some(parent.id.clone()),
+            credentials: self.start_credentials(
+                &r.host_id,
+                &caps,
+                &parent.workspace,
+                cwd.as_deref(),
+            ),
             cwd,
             typed_input: None,
             terminal_brightness: brightness,

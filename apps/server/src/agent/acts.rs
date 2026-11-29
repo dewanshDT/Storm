@@ -256,6 +256,12 @@ impl AgentManager {
                     spawn: false,
                     resumed_from: None,
                     child_of: Some(parent.id.clone()),
+                    credentials: self.start_credentials(
+                        &child.host_id,
+                        &caps,
+                        &parent.workspace,
+                        cwd.as_deref(),
+                    ),
                     cwd,
                     typed_input: None,
                     terminal_brightness: brightness,
