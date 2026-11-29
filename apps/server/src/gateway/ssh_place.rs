@@ -4,18 +4,17 @@
 //! nowhere else: not argv, not the command string, not a log. The remote side
 //! is one fixed POSIX `sh` script that takes its inputs from stdin.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
-use russh::client;
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use sha1::Sha1;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+use super::ssh_place_agent::Agent;
+
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(40);
-const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_READBACK: usize = 1024 * 1024;
 const MAX_PATH: usize = 4096;
 
@@ -217,22 +216,21 @@ fn pattern_names(pattern: &str, wanted: &str) -> bool {
     pattern.eq_ignore_ascii_case(wanted)
 }
 
-/// The host key blobs of the `allowed_hosts` lines that name this host and
-/// port. A non-default port is written `[host]:port`, as in `known_hosts`.
-pub fn allowed_blobs(allowed_hosts: &[String], host: &str, port: u16) -> Vec<Vec<u8>> {
+/// The `allowed_hosts` lines that name this host and port. A non-default
+/// port is written `[host]:port`, as in `known_hosts`.
+pub fn allowed_lines(allowed_hosts: &[String], host: &str, port: u16) -> Vec<String> {
     let wanted = host_string(&host.to_ascii_lowercase(), port);
     allowed_hosts
         .iter()
-        .filter_map(|line| {
+        .filter(|line| {
             let mut parts = line.split_whitespace();
-            let patterns = parts.next()?;
-            let blob = parts.nth(1)?;
-            patterns
-                .split(',')
-                .any(|p| pattern_names(p, &wanted))
-                .then(|| data_encoding::BASE64.decode(blob.as_bytes()).ok())
-                .flatten()
+            let (Some(patterns), Some(_), Some(_)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            patterns.split(',').any(|p| pattern_names(p, &wanted))
         })
+        .cloned()
         .collect()
 }
 
@@ -241,7 +239,9 @@ pub fn allowed_blobs(allowed_hosts: &[String], host: &str, port: u16) -> Vec<Vec
 /// Reads `path`, `var`, `mode` (`-` keeps the file's own) and the value's
 /// byte length, one per line, then the value, from stdin. No single quotes:
 /// the whole text is the one quoted argument of `sh -c`.
-const SCRIPT: &str = r#"umask 077
+const SCRIPT: &str = r#"LC_ALL=C
+export LC_ALL
+umask 077
 fail() { echo "storm:error $1"; exit 1; }
 IFS= read -r path && IFS= read -r var && IFS= read -r mode && IFS= read -r len || fail bad_input
 case $len in ""|*[!0-9]*) fail bad_input;; esac
@@ -257,39 +257,52 @@ if [ -L "$path" ]; then fail symlink; fi
 if [ -e "$path" ]; then
   [ -f "$path" ] || fail not_regular
   [ -r "$path" ] || fail unreadable
+  [ -O "$path" ] || [ "$(id -u)" = 0 ] || fail owner_mismatch
   existed=1
 fi
 line=$(mktemp "$dir/.storm-line-XXXXXX") || fail temp_failed
 tmp=$(mktemp "$dir/.storm-new-XXXXXX") || { rm -f "$line"; fail temp_failed; }
 trap "rm -f \"\$line\" \"\$tmp\"" EXIT
+trap "exit 1" HUP INT TERM
 { printf "%s=" "$var"; head -c "$len"; printf "\n"; } > "$line" || fail write_failed
 got=$(wc -c < "$line")
 set -- $got
 [ "$1" -eq $((len + ${#var} + 2)) ] || fail short_input
-bak=
-if [ -n "$existed" ]; then
-  if grep -E -e "^(export[[:space:]]+)?${var}=" -- "$path" | cmp -s - "$line"; then
-    echo "storm:unchanged"
-    exit 0
+finish() {
+  result=$2
+  if [ -n "$existed" ] && [ "$mode" = "-" ]; then
+    perms=$(ls -ld -- "$path")
+    set -- $perms
+    case $1 in
+      ????r*|???????r*)
+        m=$(stat -c %a -- "$path" 2>/dev/null || stat -f %Lp -- "$path" 2>/dev/null)
+        echo "storm:warn ${m:-$1}";;
+    esac
   fi
-  bak="$path.storm-bak-$(date -u +%Y%m%dT%H%M%SZ)"
-  [ -e "$bak" ] && bak="$bak.$$"
-  cp -p -- "$path" "$bak" || fail backup_failed
+  echo "storm:$result"
+  echo "storm:readback"
+  head -c 1048577 -- "$path"
+  exit 0
+}
+if [ -n "$existed" ]; then
+  if grep -a -E -e "^(export[[:space:]]+)?${var}=" -- "$path" | cmp -s - "$line"; then
+    finish x unchanged
+  fi
+  bak=$(mktemp "$path.storm-bak-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") || fail backup_failed
+  cp -p -- "$path" "$bak" || { rm -f "$bak"; fail backup_failed; }
   cp -p -- "$path" "$tmp" || fail write_failed
   chmod u+rw "$tmp" 2>/dev/null
-  grep -v -E -e "^(export[[:space:]]+)?${var}=" -- "$path" > "$tmp"
-  [ $? -le 1 ] || fail write_failed
+  awk -v pat="^(export[[:space:]]+)?${var}=" "FNR == NR { nl = \$0; next } \$0 ~ pat { if (!done) { print nl; done = 1 } next } { print } END { if (!done) print nl }" "$line" "$path" > "$tmp" || fail write_failed
+else
+  cat -- "$line" > "$tmp" || fail write_failed
 fi
-cat -- "$line" >> "$tmp" || fail write_failed
 if [ "$mode" != "-" ]; then chmod "$mode" "$tmp" || fail chmod_failed; fi
 mv -f -- "$tmp" "$path" || fail move_failed
-if [ -n "$existed" ]; then echo "storm:placed $bak"; else echo "storm:created"; fi
+if [ -n "$existed" ]; then finish x "placed $bak"; else finish x created; fi
 "#;
 
-const READBACK: &str = r#"IFS= read -r p && cat -- "$p""#;
-
-fn command(script: &str) -> String {
-    format!("sh -c '{script}'")
+fn command() -> String {
+    format!("sh -c '{SCRIPT}'")
 }
 
 /// What the remote script said, from the fixed vocabulary it can say.
@@ -307,6 +320,7 @@ const REMOTE_REASONS: &[&str] = &[
     "symlink",
     "not_regular",
     "unreadable",
+    "owner_mismatch",
     "temp_failed",
     "write_failed",
     "short_input",
@@ -323,26 +337,40 @@ pub fn remote_reason(reason: &str) -> &'static str {
         .unwrap_or("unknown")
 }
 
-pub fn parse_status(stdout: &[u8]) -> Result<Outcome, &'static str> {
-    let text = String::from_utf8_lossy(stdout);
-    let line = text
-        .lines()
-        .rev()
-        .find_map(|l| l.strip_prefix("storm:"))
-        .ok_or("no_status")?;
-    match line.split_once(' ') {
-        None if line == "created" => Ok(Outcome::Created),
-        None if line == "unchanged" => Ok(Outcome::Unchanged),
-        Some(("placed", backup)) => Ok(Outcome::Replaced {
-            backup: backup
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_PATH + 64)
-                .collect(),
-        }),
-        Some(("error", reason)) => Err(remote_reason(reason.trim())),
-        _ => Err("no_status"),
+pub const MARKER: &[u8] = b"storm:readback\n";
+
+/// The status lines the script printed before the file's own bytes: the
+/// outcome and an optional mode warning.
+pub fn parse_status(header: &[u8]) -> Result<(Outcome, Option<String>), &'static str> {
+    let text = String::from_utf8_lossy(header);
+    let mut warning = None;
+    let mut outcome = None;
+    for line in text.lines().filter_map(|l| l.strip_prefix("storm:")) {
+        match line.split_once(' ') {
+            None if line == "created" => outcome = Some(Outcome::Created),
+            None if line == "unchanged" => outcome = Some(Outcome::Unchanged),
+            Some(("placed", backup)) => {
+                outcome = Some(Outcome::Replaced {
+                    backup: backup
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(MAX_PATH + 64)
+                        .collect(),
+                })
+            }
+            Some(("warn", mode)) => {
+                let mode: String = mode
+                    .chars()
+                    .filter(|c| c.is_ascii_graphic())
+                    .take(16)
+                    .collect();
+                warning = Some(format!("file is readable by group/others (mode {mode})"));
+            }
+            Some(("error", reason)) => return Err(remote_reason(reason.trim())),
+            _ => {}
+        }
     }
+    outcome.map(|o| (o, warning)).ok_or("no_status")
 }
 
 /// The script's stdin: four header lines, then the value.
@@ -373,202 +401,265 @@ pub fn verified(content: &[u8], var: &str, rest: &[u8]) -> bool {
     matches!((found.next(), found.next()), (Some(one), None) if one == rest)
 }
 
-// ---- the connection ----------------------------------------------------------
+// ---- the ssh client ----------------------------------------------------------
+
+pub struct Done {
+    pub outcome: Outcome,
+    /// False when the file was too large to read back and compare.
+    pub verified: bool,
+    pub warning: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaceError {
+    ClientMissing,
     ConnectFailed,
     HostKeyNotAllowed,
     AuthFailed,
+    /// The script refused or failed with nothing changed.
     Remote(&'static str),
+    /// The script wrote the file and the read-back disagrees.
+    VerifyMismatch(&'static str),
+    /// The login succeeded and then the answer never came: the file may or
+    /// may not have been written.
+    Unknown,
 }
 
-struct Pinned {
-    allowed: Vec<Vec<u8>>,
-    rejected: Arc<Mutex<bool>>,
+/// `ssh` from the server's own `PATH`, else the usual places.
+pub fn find_ssh() -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/usr/bin", "/bin", "/usr/local/bin"].map(std::path::PathBuf::from))
+        .map(|d| d.join("ssh"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
-impl client::Handler for Pinned {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        key: &PublicKeyOrCertificate,
-    ) -> Result<bool, Self::Error> {
-        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            return Ok(false);
+/// The host key types of known_hosts lines, as `HostKeyAlgorithms` names:
+/// never `ssh-rsa` (SHA-1), and no certificates.
+fn host_key_algorithms(lines: &[String]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in lines {
+        let names: &[&str] = match line.split_whitespace().nth(1) {
+            Some("ssh-rsa") => &["rsa-sha2-512", "rsa-sha2-256"],
+            Some("ssh-ed25519") => &["ssh-ed25519"],
+            Some("ecdsa-sha2-nistp256") => &["ecdsa-sha2-nistp256"],
+            Some("ecdsa-sha2-nistp384") => &["ecdsa-sha2-nistp384"],
+            Some("ecdsa-sha2-nistp521") => &["ecdsa-sha2-nistp521"],
+            _ => &[],
         };
-        let ok = key
-            .to_bytes()
-            .is_ok_and(|blob| self.allowed.contains(&blob));
-        if !ok {
-            *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        }
-        Ok(ok)
-    }
-}
-
-/// An algorithm without its rsa hash: one host key serves all of them.
-fn family(a: &russh::keys::Algorithm) -> russh::keys::Algorithm {
-    match a {
-        russh::keys::Algorithm::Rsa { .. } => russh::keys::Algorithm::Rsa { hash: None },
-        other => other.clone(),
-    }
-}
-
-/// The host key algorithms to offer: only those the allowed keys use, so a
-/// server with several keys presents one that can be checked.
-fn preferred(allowed: &[Vec<u8>]) -> russh::Preferred {
-    let algorithms: Vec<_> = allowed
-        .iter()
-        .filter_map(|blob| russh::keys::PublicKey::from_bytes(blob).ok())
-        .map(|k| family(&k.algorithm()))
-        .collect();
-    let mut preferred = russh::Preferred::DEFAULT;
-    let keep: Vec<_> = preferred
-        .key
-        .iter()
-        .filter(|a| algorithms.contains(&family(a)))
-        .cloned()
-        .collect();
-    if !keep.is_empty() {
-        preferred.key = keep.into();
-    }
-    preferred
-}
-
-struct Output {
-    stdout: Zeroizing<Vec<u8>>,
-}
-
-async fn exec(
-    handle: &client::Handle<Pinned>,
-    command: &str,
-    input: &[u8],
-    cap: usize,
-) -> Result<Output, PlaceError> {
-    let remote = PlaceError::Remote("channel_failed");
-    let mut channel = handle.channel_open_session().await.map_err(|_| remote)?;
-    channel.exec(true, command).await.map_err(|_| remote)?;
-    channel
-        .data_bytes(input.to_vec())
-        .await
-        .map_err(|_| remote)?;
-    channel.eof().await.map_err(|_| remote)?;
-    let mut stdout = Zeroizing::new(Vec::new());
-    let mut exit = None;
-    let mut over = false;
-    while let Some(msg) = channel.wait().await {
-        match msg {
-            russh::ChannelMsg::Data { data } => {
-                if stdout.len() + data.len() > cap {
-                    over = true;
-                } else {
-                    stdout.extend_from_slice(&data);
-                }
+        for n in names {
+            if !out.contains(n) {
+                out.push(n);
             }
-            russh::ChannelMsg::ExitStatus { exit_status } => exit = Some(exit_status),
-            russh::ChannelMsg::Failure => return Err(remote),
-            russh::ChannelMsg::Close => break,
-            _ => {}
         }
     }
-    if over {
-        return Err(PlaceError::Remote("output_too_large"));
-    }
-    let _ = exit;
-    Ok(Output { stdout })
+    out.join(",")
 }
 
-/// Connects, checks the host key against `allowed`, logs in with `key`,
+/// A 0700 directory removed on drop: the agent socket, the known_hosts file
+/// and the public key live here for one ssh process.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir =
+            std::env::temp_dir().join(format!("storm-place-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn private_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+/// The arguments of the one ssh invocation. Nothing here is user data but the
+/// user, port and host, each validated, and the host after `--`.
+fn ssh_args(target: &Target, dir: &std::path::Path, algorithms: &str) -> Vec<String> {
+    let d = |name: &str| dir.join(name).display().to_string();
+    let mut a: Vec<String> = Vec::new();
+    for o in ["-F".to_string(), "/dev/null".to_string()] {
+        a.push(o);
+    }
+    for o in [
+        "BatchMode=yes".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
+        format!("UserKnownHostsFile={}", d("known_hosts")),
+        "GlobalKnownHostsFile=/dev/null".to_string(),
+        format!("IdentityAgent={}", d("agent.sock")),
+        "IdentitiesOnly=yes".to_string(),
+        format!("IdentityFile={}", d("key.pub")),
+        "PreferredAuthentications=publickey".to_string(),
+        "ForwardAgent=no".to_string(),
+        "ClearAllForwardings=yes".to_string(),
+        "UpdateHostKeys=no".to_string(),
+        "ProxyCommand=none".to_string(),
+        "ProxyJump=none".to_string(),
+        "PermitLocalCommand=no".to_string(),
+        "ControlMaster=no".to_string(),
+        "ControlPath=none".to_string(),
+        "CheckHostIP=no".to_string(),
+        "LogLevel=INFO".to_string(),
+        format!("HostKeyAlgorithms={algorithms}"),
+        "ConnectTimeout=10".to_string(),
+    ] {
+        a.push("-o".into());
+        a.push(o);
+    }
+    a.extend([
+        "-l".to_string(),
+        target.user.clone(),
+        "-p".to_string(),
+        target.port.to_string(),
+        "--".to_string(),
+        target.host.clone(),
+        command(),
+    ]);
+    a
+}
+
+fn classify(stderr: &[u8]) -> Option<PlaceError> {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("host key verification failed")
+        || text.contains("remote host identification has changed")
+        || text.contains("no matching host key type")
+    {
+        Some(PlaceError::HostKeyNotAllowed)
+    } else if text.contains("permission denied") {
+        Some(PlaceError::AuthFailed)
+    } else {
+        None
+    }
+}
+
+fn find_marker(out: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while let Some(i) = out[at..]
+        .windows(MARKER.len())
+        .position(|w| w == MARKER)
+        .map(|i| i + at)
+    {
+        if i == 0 || out[i - 1] == b'\n' {
+            return Some(i);
+        }
+        at = i + 1;
+    }
+    None
+}
+
+/// Runs the system `ssh` to the target, logging in with the chosen key
+/// through a one-shot agent that signs only for the host key `lines` name,
 /// writes the line and reads the file back. `rest` is what follows `VAR=`.
 pub async fn place(
     target: &Target,
-    allowed: Vec<Vec<u8>>,
-    key: russh::keys::PrivateKey,
+    lines: &[String],
+    public_line: &str,
+    pem: &str,
     var: &str,
     mode: Option<&str>,
     rest: &[u8],
-) -> Result<Outcome, PlaceError> {
-    match tokio::time::timeout(
-        TOTAL_TIMEOUT,
-        place_inner(target, allowed, key, var, mode, rest),
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err(PlaceError::ConnectFailed),
-    }
-}
-
-async fn place_inner(
-    target: &Target,
-    allowed: Vec<Vec<u8>>,
-    key: russh::keys::PrivateKey,
-    var: &str,
-    mode: Option<&str>,
-    rest: &[u8],
-) -> Result<Outcome, PlaceError> {
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
-        preferred: preferred(&allowed),
-        ..Default::default()
-    });
-    let rejected = Arc::new(Mutex::new(false));
-    let handler = Pinned {
-        allowed,
-        rejected: rejected.clone(),
-    };
-    let address = if target.host.contains(':') {
-        format!("[{}]:{}", target.host, target.port)
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
-    let connected =
-        tokio::time::timeout(CONNECT_TIMEOUT, client::connect(config, address, handler)).await;
-    let mut handle = match connected {
-        Ok(Ok(h)) => h,
-        _ => {
-            return Err(if *rejected.lock().unwrap_or_else(|e| e.into_inner()) {
-                PlaceError::HostKeyNotAllowed
-            } else {
-                PlaceError::ConnectFailed
-            });
-        }
-    };
-    let hash = handle
-        .best_supported_rsa_hash()
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(Some(HashAlg::Sha256));
-    let login = handle
-        .authenticate_publickey(
-            &target.user,
-            PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-        )
-        .await;
-    if !login.is_ok_and(|r| r.success()) {
-        return Err(PlaceError::AuthFailed);
-    }
+) -> Result<Done, PlaceError> {
+    let ssh = find_ssh().ok_or(PlaceError::ClientMissing)?;
+    let scratch = Scratch::new().map_err(|_| PlaceError::ConnectFailed)?;
+    let dir = &scratch.0;
+    private_file(&dir.join("known_hosts"), &(lines.join("\n") + "\n"))
+        .and_then(|()| private_file(&dir.join("key.pub"), &format!("{public_line}\n")))
+        .map_err(|_| PlaceError::ConnectFailed)?;
+    let agent = Agent::start(&dir.join("agent.sock"), dir, pem, public_line, lines)
+        .map_err(|_| PlaceError::ConnectFailed)?;
+    let mut child = tokio::process::Command::new(ssh)
+        .args(ssh_args(target, dir, &host_key_algorithms(lines)))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("LANG", "C")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| PlaceError::ClientMissing)?;
     let input = frame(&target.path, var, mode, rest);
-    let wrote = exec(&handle, &command(SCRIPT), &input, MAX_OUTPUT).await?;
-    let outcome = parse_status(&wrote.stdout).map_err(PlaceError::Remote)?;
-    let back = exec(
-        &handle,
-        &command(READBACK),
-        format!("{}\n", target.path).as_bytes(),
-        MAX_READBACK,
-    )
-    .await
-    .map_err(|_| PlaceError::Remote("verify_unreadable"))?;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "", "")
-        .await;
-    if !verified(&back.stdout, var, rest) {
-        return Err(PlaceError::Remote("verify_mismatch"));
+    let (mut stdin, mut stdout, mut stderr) = (
+        child.stdin.take().ok_or(PlaceError::ConnectFailed)?,
+        child.stdout.take().ok_or(PlaceError::ConnectFailed)?,
+        child.stderr.take().ok_or(PlaceError::ConnectFailed)?,
+    );
+    let run = async {
+        let write = async {
+            let _ = stdin.write_all(&input).await;
+            drop(stdin);
+        };
+        let read_out = async {
+            let mut out = Zeroizing::new(Vec::new());
+            let _ = (&mut stdout)
+                .take((MAX_READBACK + 16 * 1024) as u64)
+                .read_to_end(&mut out)
+                .await;
+            out
+        };
+        let read_err = async {
+            let mut err = Vec::new();
+            let _ = (&mut stderr).take(16 * 1024).read_to_end(&mut err).await;
+            err
+        };
+        let ((), out, err) = tokio::join!(write, read_out, read_err);
+        let _ = child.wait().await;
+        (out, err)
+    };
+    let ran = tokio::time::timeout(TOTAL_TIMEOUT, run).await;
+    let signed = agent.signed.load(Ordering::SeqCst);
+    drop(agent);
+    let Ok((out, err)) = ran else {
+        return Err(if signed {
+            PlaceError::Unknown
+        } else {
+            PlaceError::ConnectFailed
+        });
+    };
+    let split = find_marker(&out);
+    let header = &out[..split.unwrap_or(out.len())];
+    match parse_status(header) {
+        Err("no_status") => Err(classify(&err).unwrap_or(if signed {
+            PlaceError::Unknown
+        } else {
+            PlaceError::ConnectFailed
+        })),
+        Err(reason) => Err(PlaceError::Remote(reason)),
+        Ok((outcome, warning)) => {
+            let content = split.map(|i| &out[i + MARKER.len()..]);
+            let verified_ok = match content {
+                Some(c) if c.len() <= MAX_READBACK => Some(verified(c, var, rest)),
+                _ => None,
+            };
+            match verified_ok {
+                Some(false) => Err(PlaceError::VerifyMismatch("verify_mismatch")),
+                other => Ok(Done {
+                    outcome,
+                    verified: other.is_some(),
+                    warning,
+                }),
+            }
+        }
     }
-    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -576,9 +667,31 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    /// Shells the script is run under: the box's `sh`, plus dash and
+    /// busybox's ash where they exist.
+    fn shells() -> Vec<Vec<&'static str>> {
+        let have = |name: &str| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .any(|d| d.join(name).is_file())
+        };
+        let mut out = vec![vec!["sh"]];
+        if have("dash") {
+            out.push(vec!["dash"]);
+        }
+        if have("busybox") {
+            out.push(vec!["busybox", "ash"]);
+        }
+        out
+    }
+
     fn run_script(input: &[u8]) -> (i32, String) {
+        run_script_in(&["sh"], input)
+    }
+
+    fn run_script_in(shell: &[&str], input: &[u8]) -> (i32, String) {
         use std::io::Write;
-        let mut child = Command::new("sh")
+        let mut child = Command::new(shell[0])
+            .args(&shell[1..])
             .arg("-c")
             .arg(SCRIPT)
             .stdin(Stdio::piped())
@@ -588,15 +701,27 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(input).unwrap();
         let out = child.wait_with_output().unwrap();
-        (
-            out.status.code().unwrap(),
-            String::from_utf8(out.stdout).unwrap(),
-        )
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let header = text.split("storm:readback\n").next().unwrap().to_string();
+        (out.status.code().unwrap(), header)
     }
 
-    fn place_file(path: &std::path::Path, var: &str, mode: Option<&str>, rest: &str) -> String {
+    fn place_raw(path: &std::path::Path, var: &str, mode: Option<&str>, rest: &str) -> String {
         let (_, out) = run_script(&frame(path.to_str().unwrap(), var, mode, rest.as_bytes()));
         out
+    }
+
+    /// The status without the mode warning, which these tests' default-mode
+    /// files would all raise.
+    fn place_file(path: &std::path::Path, var: &str, mode: Option<&str>, rest: &str) -> String {
+        strip_warning(&place_raw(path, var, mode, rest))
+    }
+
+    fn strip_warning(out: &str) -> String {
+        out.lines()
+            .filter(|l| !l.starts_with("storm:warn"))
+            .map(|l| format!("{l}\n"))
+            .collect()
     }
 
     fn backups(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -617,8 +742,7 @@ mod tests {
     #[test]
     fn the_command_has_no_single_quote_inside_and_no_user_data() {
         assert!(!SCRIPT.contains('\''));
-        assert!(!READBACK.contains('\''));
-        let c = command(SCRIPT);
+        let c = command();
         assert!(c.starts_with("sh -c '") && c.ends_with("'"));
     }
 
@@ -687,7 +811,7 @@ mod tests {
             line("app.example.com,10.0.0.5", "QUFB"),
             line("[app.example.com]:2222", "QkJC"),
         ];
-        let blobs = |h: &str, p| allowed_blobs(&lines, h, p);
+        let blobs = |h: &str, p| allowed_lines(&lines, h, p);
         assert_eq!(blobs("app.example.com", 22).len(), 1);
         assert_eq!(blobs("APP.example.com", 22).len(), 1);
         assert_eq!(blobs("10.0.0.5", 22).len(), 1);
@@ -706,35 +830,40 @@ mod tests {
             data_encoding::BASE64.encode(&hash)
         );
         assert_eq!(
-            allowed_blobs(std::slice::from_ref(&hashed), "hashed.example", 2200).len(),
+            allowed_lines(std::slice::from_ref(&hashed), "hashed.example", 2200).len(),
             1
         );
         assert_eq!(
-            allowed_blobs(std::slice::from_ref(&hashed), "hashed.example", 22).len(),
+            allowed_lines(std::slice::from_ref(&hashed), "hashed.example", 22).len(),
             0
         );
-        assert_eq!(allowed_blobs(&[hashed], "other.example", 2200).len(), 0);
+        assert_eq!(allowed_lines(&[hashed], "other.example", 2200).len(), 0);
     }
 
     #[test]
     fn status_lines_parse_into_the_fixed_vocabulary() {
-        assert_eq!(parse_status(b"storm:created\n"), Ok(Outcome::Created));
+        let got = |s: &[u8]| parse_status(s);
+        assert_eq!(got(b"storm:created\n"), Ok((Outcome::Created, None)));
         assert_eq!(
-            parse_status(b"noise\nstorm:unchanged\n"),
-            Ok(Outcome::Unchanged)
+            got(b"noise\nstorm:unchanged\n"),
+            Ok((Outcome::Unchanged, None))
         );
         assert_eq!(
-            parse_status(b"storm:placed /srv/.env.storm-bak-20260101T000000Z\n"),
-            Ok(Outcome::Replaced {
-                backup: "/srv/.env.storm-bak-20260101T000000Z".into()
-            })
+            got(b"storm:warn 644\nstorm:placed /srv/.env.storm-bak-1-abc\n"),
+            Ok((
+                Outcome::Replaced {
+                    backup: "/srv/.env.storm-bak-1-abc".into()
+                },
+                Some("file is readable by group/others (mode 644)".into())
+            ))
         );
-        assert_eq!(parse_status(b"storm:error no_dir\n"), Err("no_dir"));
+        assert_eq!(got(b"storm:error no_dir\n"), Err("no_dir"));
+        assert_eq!(got(b"storm:error owner_mismatch\n"), Err("owner_mismatch"));
         assert_eq!(
-            parse_status(b"storm:error whatever the remote says\n"),
+            got(b"storm:error whatever the remote says\n"),
             Err("unknown")
         );
-        assert_eq!(parse_status(b""), Err("no_status"));
+        assert_eq!(got(b""), Err("no_status"));
     }
 
     #[test]
@@ -773,7 +902,7 @@ mod tests {
         assert_eq!(out, format!("storm:placed {}\n", bak[0].display()));
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "# keep\nA=1\nB=2\nTOKEN=new\n"
+            "# keep\nA=1\nTOKEN=new\nB=2\n"
         );
         assert_eq!(mode_of(&file), 0o640);
         assert_eq!(mode_of(&bak[0]), 0o640);
@@ -782,6 +911,66 @@ mod tests {
             "# keep\nA=1\nTOKEN=old\nexport TOKEN=older\nB=2"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_survive_a_replacement() {
+        let dir = tempdir::TempDir::new("storm-place").unwrap();
+        let file = dir.path().join("app.env");
+        let mut original = b"LATIN=caf\xe9\nNUL=a\0b\nTOKEN=old\n".to_vec();
+        original.extend_from_slice(b"TAIL=\xff\xfe\n");
+        std::fs::write(&file, &original).unwrap();
+        assert!(place_file(&file, "TOKEN", None, "new").starts_with("storm:placed "));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"LATIN=caf\xe9\nNUL=a\0b\nTOKEN=new\nTAIL=\xff\xfe\n"
+        );
+        assert_eq!(place_file(&file, "TOKEN", None, "new"), "storm:unchanged\n");
+    }
+
+    #[test]
+    fn a_world_readable_file_is_placed_with_a_warning_unless_a_mode_is_set() {
+        let dir = tempdir::TempDir::new("storm-place").unwrap();
+        let file = dir.path().join("app.env");
+        std::fs::write(&file, "A=1\n").unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        let out = place_raw(&file, "B", None, "2");
+        assert!(out.starts_with("storm:warn 644\nstorm:placed "), "{out}");
+        assert_eq!(mode_of(&file), 0o644);
+        let out = place_file(&file, "C", Some("600"), "3");
+        assert!(!out.contains("warn"), "{out}");
+        assert_eq!(mode_of(&file), 0o600);
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        assert!(!place_raw(&file, "D", None, "4").contains("warn"));
+    }
+
+    #[test]
+    fn the_script_gives_the_same_result_under_every_shell_here() {
+        for shell in shells() {
+            let dir = tempdir::TempDir::new("storm-place").unwrap();
+            let file = dir.path().join("app.env");
+            std::fs::write(&file, "A=1\nTOKEN=old\nexport TOKEN=dup\nB=2\n").unwrap();
+            let input = frame(file.to_str().unwrap(), "TOKEN", None, b"it is $HOME `x`");
+            let (_, out) = run_script_in(&shell, &input);
+            let out = strip_warning(&out);
+            assert!(out.starts_with("storm:placed "), "{shell:?} {out}");
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "A=1\nTOKEN=it is $HOME `x`\nB=2\n",
+                "{shell:?}"
+            );
+            let (_, out) = run_script_in(&shell, &input);
+            assert_eq!(strip_warning(&out), "storm:unchanged\n", "{shell:?}");
+            let fresh = dir.path().join("fresh.env");
+            let input = frame(fresh.to_str().unwrap(), "A", None, b"1");
+            assert_eq!(
+                run_script_in(&shell, &input).1,
+                "storm:created\n",
+                "{shell:?}"
+            );
+        }
     }
 
     #[test]

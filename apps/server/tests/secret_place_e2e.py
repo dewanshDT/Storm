@@ -131,16 +131,23 @@ def main():
     user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
     user_pub = open(os.path.join(TESTDATA, "ed.pub")).read().strip()
     key_pem = open(os.path.join(TESTDATA, "ed.key")).read()
-    for name in ("good", "bad"):
+    for name in ("good", "bad", "noauth", "cert"):
         d = os.path.join(work, f"sshd_{name}")
         os.makedirs(d)
         subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", os.path.join(d, "host_key")], check=True)
         pub = open(os.path.join(d, "host_key.pub")).read().strip()
         with open(os.path.join(d, "authorized_keys"), "w") as f:
-            f.write(user_pub + "\n")
+            f.write("" if name == "noauth" else user_pub + "\n")
+        extra = ""
+        if name == "cert":
+            subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-f", os.path.join(d, "ca")], check=True)
+            subprocess.run([keygen, "-q", "-s", os.path.join(d, "ca"), "-I", "host", "-h", "-n", "127.0.0.1",
+                            os.path.join(d, "host_key.pub")], check=True)
+            extra = (f"HostCertificate {d}/host_key-cert.pub\n"
+                     "HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com\n")
         p = free_port()
         with open(os.path.join(d, "sshd_config"), "w") as f:
-            f.write(f"Port {p}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\n"
+            f.write(f"Port {p}\nListenAddress 127.0.0.1\nHostKey {d}/host_key\n{extra}"
                     f"AuthorizedKeysFile {d}/authorized_keys\nPidFile {d}/sshd.pid\n"
                     "UsePAM no\nPasswordAuthentication no\nStrictModes no\nLogLevel ERROR\n")
         sshds[name] = {"port": p, "pub": pub, "dir": d, "proc": None}
@@ -149,9 +156,13 @@ def main():
 
     app_env = os.path.join(dest, "app.env")
     bad_env = os.path.join(dest, "bad.env")
-    with open(app_env, "w") as f:
-        f.write("# keep me\nKEEP=1\nAPP_VAR=old\nexport APP_VAR=older\nOTHER=2\n")
+    warn_env = os.path.join(dest, "warn.env")
+    with open(app_env, "wb") as f:
+        f.write(b"# keep me\nKEEP=1\nAPP_VAR=old\nLATIN=caf\xe9\nexport APP_VAR=older\nOTHER=2\n")
     os.chmod(app_env, 0o640)
+    with open(warn_env, "w") as f:
+        f.write("X=1\n")
+    os.chmod(warn_env, 0o644)
 
     runner = os.path.join(work, "runner.sh")
     with open(runner, "w") as f:
@@ -165,6 +176,9 @@ run() {{
 run good "$(cat port_good)" "{app_env}"
 run again "$(cat port_good)" "{app_env}"
 run bad "$(cat port_bad)" "{bad_env}"
+run noauth "$(cat port_noauth)" "{bad_env}"
+run cert "$(cat port_cert)" "{bad_env}"
+run warn "$(cat port_good)" "{warn_env}"
 echo done > done
 sleep 600
 """)
@@ -203,7 +217,9 @@ command = "{runner}"
             "ssh": {"allowed_hosts": [
                 f"[127.0.0.1]:{sshds['good']['port']} {sshds['good']['pub']}",
                 # The bad sshd presents its own key, which this line does not name.
-                f"[127.0.0.1]:{sshds['bad']['port']} {sshds['good']['pub']}"]}}, auth=owner)
+                f"[127.0.0.1]:{sshds['bad']['port']} {sshds['good']['pub']}",
+                f"[127.0.0.1]:{sshds['noauth']['port']} {sshds['noauth']['pub']}",
+                f"[127.0.0.1]:{sshds['cert']['port']} {sshds['cert']['pub']}"]}}, auth=owner)
         check("and an ssh key allowed to those hosts", status == 201, created)
 
         _, issued = call("POST", "/v1/agent/hosts/enrollments", {"server_url": base}, auth=owner)
@@ -258,21 +274,31 @@ command = "{runner}"
         check("the placement succeeds", read("rc_good").strip() == "0", out_good)
         check("it says where and names the backup",
               out_good.startswith("placed APP_SECRET as APP_VAR in 127.0.0.1:") and "(backup: " in out_good, out_good)
-        content = open(app_env).read()
+        raw = open(app_env, "rb").read()
+        content = raw.decode("latin-1")
         lines = content.splitlines()
         check("the file has the line, once, as written", lines.count(f"APP_VAR={CANARY}") == 1
               and sum(1 for l in lines if "APP_VAR=" in l) == 1, content)
-        check("the other lines are untouched", {"# keep me", "KEEP=1", "OTHER=2"} <= set(lines), content)
+        check("the other lines are untouched, a Latin-1 one included", {"# keep me", "KEEP=1", "OTHER=2"} <= set(lines)
+              and b"LATIN=caf\xe9\n" in raw, content)
+        check("the first VAR line is replaced in place", lines.index(f"APP_VAR={CANARY}") == 2, lines)
         check("the file keeps its mode", stat.S_IMODE(os.stat(app_env).st_mode) == 0o640)
         baks = glob.glob(app_env + ".storm-bak-*")
         check("one backup holds the old file, with its mode",
-              len(baks) == 1 and open(baks[0]).read().startswith("# keep me\nKEEP=1\nAPP_VAR=old\n")
+              len(baks) == 1 and open(baks[0], "rb").read().startswith(b"# keep me\nKEEP=1\nAPP_VAR=old\n")
               and stat.S_IMODE(os.stat(baks[0]).st_mode) == 0o640, baks)
         check("a second identical placement is unchanged, with no new backup",
               read("rc_again").strip() == "0" and out_again.startswith("unchanged APP_SECRET")
               and len(glob.glob(app_env + ".storm-bak-*")) == 1, (out_again, glob.glob(app_env + '.storm-bak-*')))
         check("a host key the credential does not allow is refused",
               read("rc_bad").strip() != "0" and "host_key_not_allowed" in out_bad, out_bad)
+        out_noauth, out_cert, out_warn = read("out_noauth"), read("out_cert"), read("out_warn")
+        check("a host that rejects the key is auth_failed", "auth_failed" in out_noauth, out_noauth)
+        check("a host that offers only a certificate is refused, not trusted",
+              read("rc_cert").strip() != "0" and ("host_key_not_allowed" in out_cert), out_cert)
+        check("an existing file readable by others is placed, with a warning",
+              read("rc_warn").strip() == "0" and "warning: file is readable by group/others (mode 644)" in out_warn
+              and "X=1" in open(warn_env).read(), out_warn)
         check("and nothing is written there", not os.path.exists(bad_env)
               and not [n for n in os.listdir(dest) if n.startswith(".storm-")], os.listdir(dest))
         check("no temp file is left behind", not [n for n in os.listdir(dest) if n.startswith(".storm-")])
@@ -286,14 +312,15 @@ command = "{runner}"
         placed = [json.loads(d) for k, d in events if k == "credential_placed"]
         refused = [json.loads(d) for k, d in events if k == "credential_refused"]
         check("both placements are audited with the destination and the key used",
-              len(placed) == 2 and all(p["via"] == "DEPLOY_KEY" and p["var"] == "APP_VAR"
-                                       and p["destination"].endswith(f":{app_env}") for p in placed), placed)
+              len(placed) == 3 and all(p["via"] == "DEPLOY_KEY" and p["var"] == "APP_VAR"
+                                       and p["destination"].split(":")[-1] in (app_env, warn_env) and p["outcome"] in ("placed", "unchanged")
+                                       for p in placed), placed)
         check("the refusal is audited", any(r.get("reason") == "host_key_not_allowed" for r in refused), refused)
         check("no audit row holds the value", not any("CANARY-165-5" in d for _, d in events))
 
         text = "".join(collected)
         leaked = []
-        for label, blob in (("session output", text), ("out files", (out_good or "") + out_again + out_bad)):
+        for label, blob in (("session output", text), ("out files", (out_good or "") + out_again + out_bad + out_noauth + out_cert)):
             if "CANARY-165-5" in blob:
                 leaked.append(label)
         for log in (server_log, runtime_log):

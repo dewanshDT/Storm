@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use super::credentials::{detail, now, record as record_event};
 use super::gateway_store;
-use super::secret_host::{Entered, enter, internal, open, refuse, refuse_why, scope_of};
+use super::secret_host::{Entered, enter, internal, open, refuse, refuse_why, scope_of, used};
 use crate::api::Shared;
 use crate::auth::hosts::Host;
 use crate::gateway::credentials::{self as cred, Binding, Kind, Row, event};
@@ -97,6 +97,8 @@ pub struct Placed {
     pub created: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub host: String,
     pub path: String,
     pub var: String,
@@ -142,7 +144,8 @@ impl Refuser<'_> {
 }
 
 /// The ssh credential that writes: the named one, else the first in scope
-/// (by name) that lists the host. Each candidate is `(row, host key blobs)`.
+/// (by name) that lists the host. Each candidate is `(row, known_hosts lines
+/// naming the destination)`. Identity is judged before any host matching.
 async fn choose_ssh(
     state: &Shared,
     host: &Host,
@@ -150,55 +153,52 @@ async fn choose_ssh(
     body: &PlaceBody,
     verified: bool,
     refuser: &Refuser<'_>,
-) -> Result<(Row, Vec<Vec<u8>>), Code> {
+) -> Result<(Row, Vec<String>), Code> {
     let mut rows = super::ssh_agent::in_scope_ssh(state, host, &entered.session.id)?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     let allowed = |row: &Row| match row.binding() {
         Binding::Ssh(b) => {
-            ssh_place::allowed_blobs(&b.allowed_hosts, &body.target.host, body.target.port)
+            ssh_place::allowed_lines(&b.allowed_hosts, &body.target.host, body.target.port)
         }
         _ => Vec::new(),
     };
-    let chosen = match &body.with {
+    match &body.with {
         Some(with) => {
             let Some(row) = rows.into_iter().find(|r| &r.name == with) else {
                 return Err(refuser
                     .code(StatusCode::NOT_FOUND, "no_ssh_credential")
                     .await);
             };
-            let blobs = allowed(&row);
-            if blobs.is_empty() {
+            if row.scope_kind == "workspaces" && !verified {
+                return Err(refuser
+                    .code(StatusCode::FORBIDDEN, "identity_unverified")
+                    .await);
+            }
+            let lines = allowed(&row);
+            if lines.is_empty() {
                 return Err(refuser
                     .code(StatusCode::FORBIDDEN, "host_key_not_allowed")
                     .await);
             }
-            (row, blobs)
+            Ok((row, lines))
         }
         None => {
             let found = rows
                 .into_iter()
                 .filter(|r| verified || r.scope_kind != "workspaces")
                 .map(|r| {
-                    let blobs = allowed(&r);
-                    (r, blobs)
+                    let lines = allowed(&r);
+                    (r, lines)
                 })
-                .find(|(_, blobs)| !blobs.is_empty());
+                .find(|(_, lines)| !lines.is_empty());
             match found {
-                Some(found) => found,
-                None => {
-                    return Err(refuser
-                        .code(StatusCode::NOT_FOUND, "no_ssh_credential")
-                        .await);
-                }
+                Some(found) => Ok(found),
+                None => Err(refuser
+                    .code(StatusCode::NOT_FOUND, "no_ssh_credential")
+                    .await),
             }
         }
-    };
-    if chosen.0.scope_kind == "workspaces" && !verified {
-        return Err(refuser
-            .code(StatusCode::FORBIDDEN, "identity_unverified")
-            .await);
     }
-    Ok(chosen)
 }
 
 /// `POST …/credentials/secret/{name}/place`.
@@ -244,7 +244,7 @@ pub async fn place(
             .code(StatusCode::TOO_MANY_REQUESTS, "rate_limited")
             .await);
     }
-    let (ssh_row, allowed) = choose_ssh(state, host, &entered, &body, verified, &refuser).await?;
+    let (ssh_row, lines) = choose_ssh(state, host, &entered, &body, verified, &refuser).await?;
     let Some(value) = open(state, &row) else {
         let _ = gateway_store(state).mark_user_credential_needs_value(&row.id, &now());
         return Err(refuser.code(StatusCode::CONFLICT, "needs_value").await);
@@ -262,62 +262,49 @@ pub async fn place(
         }
     };
     drop(value);
-    let key = {
-        let plain = state
-            .gateway
-            .keys
-            .open(
-                &ssh_row.id,
-                &cred::seal_kind(&ssh_row.kind),
-                &ssh_row.sealed,
-            )
-            .ok();
-        plain
-            .as_ref()
-            .and_then(|p| std::str::from_utf8(p.expose()).ok())
-            .and_then(|pem| russh::keys::decode_secret_key(pem, None).ok())
-    };
-    let Some(key) = key else {
+    let plain = state
+        .gateway
+        .keys
+        .open(
+            &ssh_row.id,
+            &cred::seal_kind(&ssh_row.kind),
+            &ssh_row.sealed,
+        )
+        .ok();
+    let pem = plain
+        .as_ref()
+        .and_then(|p| std::str::from_utf8(p.expose()).ok());
+    let (Some(pem), Some(public_line)) = (pem, ssh_row.public_key.as_deref()) else {
         let _ = gateway_store(state).mark_user_credential_needs_value(&ssh_row.id, &now());
         return Err(refuser.code(StatusCode::CONFLICT, "needs_value").await);
     };
+    used(state, host, &entered, &row).await;
+    let destination = body.target.destination();
+    let lock = state.gateway.secret_guard.destination_lock(&destination);
+    let _turn = lock.lock().await;
     let outcome = ssh_place::place(
         &body.target,
-        allowed,
-        key,
+        &lines,
+        public_line,
+        pem,
         &body.var,
         body.mode.as_deref(),
         &rest,
     )
     .await;
     drop(rest);
-    let outcome = match outcome {
-        Ok(o) => o,
-        Err(e) => {
-            let (status, code, why) = match e {
-                PlaceError::HostKeyNotAllowed => {
-                    (StatusCode::FORBIDDEN, "host_key_not_allowed", None)
-                }
-                PlaceError::ConnectFailed => (StatusCode::BAD_GATEWAY, "connect_failed", None),
-                PlaceError::AuthFailed => (StatusCode::BAD_GATEWAY, "auth_failed", None),
-                PlaceError::Remote(why) => (StatusCode::BAD_GATEWAY, "remote_failed", Some(why)),
-            };
-            return Err(refuser.with(status, code, why).await);
-        }
+    let finished = |outcome: &str| {
+        let mut d = detail(&row);
+        d["session"] = session_id.into();
+        d["host"] = host.id.clone().into();
+        d["destination"] = destination.clone().into();
+        d["user"] = body.target.user.clone().into();
+        d["var"] = body.var.clone().into();
+        d["via"] = ssh_row.name.clone().into();
+        d["outcome"] = outcome.into();
+        d
     };
-    let (status, created, backup_path) = match outcome {
-        Outcome::Created => ("placed", true, None),
-        Outcome::Unchanged => ("unchanged", false, None),
-        Outcome::Replaced { backup } => ("placed", false, Some(backup)),
-    };
-    let mut d = detail(&row);
-    d["session"] = session_id.into();
-    d["host"] = host.id.clone().into();
-    d["destination"] = body.target.destination().into();
-    d["var"] = body.var.clone().into();
-    d["via"] = ssh_row.name.clone().into();
-    d["result"] = status.into();
-    {
+    let record_placed = |d: serde_json::Value| async {
         let auth_db = state.auth_db.lock().await;
         record_event(
             &auth_db,
@@ -326,11 +313,60 @@ pub async fn place(
             &now(),
             d,
         );
-    }
+    };
+    let done = match outcome {
+        Ok(done) => done,
+        Err(e) => {
+            let (status, code, why) = match e {
+                PlaceError::ClientMissing => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "ssh_client_missing", None)
+                }
+                PlaceError::HostKeyNotAllowed => {
+                    (StatusCode::FORBIDDEN, "host_key_not_allowed", None)
+                }
+                PlaceError::ConnectFailed => (StatusCode::BAD_GATEWAY, "connect_failed", None),
+                PlaceError::AuthFailed => (StatusCode::BAD_GATEWAY, "auth_failed", None),
+                PlaceError::Remote(why) => (StatusCode::BAD_GATEWAY, "remote_failed", Some(why)),
+                PlaceError::VerifyMismatch(why) => {
+                    record_placed(finished("verify_mismatch")).await;
+                    (StatusCode::BAD_GATEWAY, "remote_failed", Some(why))
+                }
+                PlaceError::Unknown => {
+                    record_placed(finished("unknown")).await;
+                    (StatusCode::BAD_GATEWAY, "remote_failed", Some("unknown"))
+                }
+            };
+            return Err(refuser.with(status, code, why).await);
+        }
+    };
+    let (status, created, backup_path) = match (&done.outcome, done.verified) {
+        (Outcome::Unchanged, true) => ("unchanged", false, None),
+        (Outcome::Unchanged, false) => ("placed_unverified", false, None),
+        (Outcome::Created, verified) => (
+            if verified {
+                "placed"
+            } else {
+                "placed_unverified"
+            },
+            true,
+            None,
+        ),
+        (Outcome::Replaced { backup }, verified) => (
+            if verified {
+                "placed"
+            } else {
+                "placed_unverified"
+            },
+            false,
+            Some(backup.clone()),
+        ),
+    };
+    record_placed(finished(status)).await;
     Ok(Placed {
         status,
         created,
         backup_path,
+        warning: done.warning,
         host: body.target.host,
         path: body.target.path,
         var: body.var,

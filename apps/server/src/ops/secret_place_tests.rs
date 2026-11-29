@@ -6,9 +6,7 @@ use super::secret_host_tests::{make, refusals, running_fixture};
 use super::*;
 use axum::http::StatusCode;
 
-const HOST_KEY: &str = include_str!("../../testdata/ssh/ed.key");
 const HOST_PUB: &str = include_str!("../../testdata/ssh/ed.pub");
-const OTHER_PUB: &str = include_str!("../../testdata/ssh/ed_enc.pub");
 
 fn place_path(session: &str, name: &str) -> String {
     format!("/v1/runtime/sessions/{session}/credentials/secret/{name}/place")
@@ -58,38 +56,6 @@ async fn ssh_cred(f: &SyncFixture, name: &str, scope: serde_json::Value, lines: 
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-}
-
-struct FakeSshd {
-    port: u16,
-}
-
-/// Accepts connections, completes the handshake with the test ed25519 key as
-/// its host key, and refuses every login.
-async fn fake_sshd() -> FakeSshd {
-    struct Refuses;
-    impl russh::server::Handler for Refuses {
-        type Error = russh::Error;
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let config = std::sync::Arc::new(russh::server::Config {
-        keys: vec![russh::keys::decode_secret_key(HOST_KEY, None).unwrap()],
-        auth_rejection_time: std::time::Duration::from_millis(1),
-        auth_rejection_time_initial: Some(std::time::Duration::from_millis(1)),
-        ..Default::default()
-    });
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let config = config.clone();
-            tokio::spawn(async move {
-                if let Ok(session) = russh::server::run_stream(config, stream, Refuses).await {
-                    let _ = session.await;
-                }
-            });
-        }
-    });
-    FakeSshd { port }
 }
 
 fn closed_port() -> u16 {
@@ -186,6 +152,22 @@ async fn a_workspace_scoped_ssh_credential_is_not_used_when_identity_is_unverifi
     named["with"] = "WS_DEPLOY".into();
     let (status, out) = place_as(&f, &session, "API_KEY", named, "unverified").await;
     assert_eq!((status, out["error"].as_str()), (StatusCode::FORBIDDEN, Some("identity_unverified")));
+
+    ssh_cred(
+        &f,
+        "WS_ELSEWHERE",
+        serde_json::json!({"kind": "workspaces", "workspaces": ["/w/a"]}),
+        vec![pub_line(HOST_PUB, "[elsewhere.example]:22")],
+    )
+    .await;
+    let mut named = body(port);
+    named["with"] = "WS_ELSEWHERE".into();
+    let (status, out) = place_as(&f, &session, "API_KEY", named, "unverified").await;
+    assert_eq!(
+        (status, out["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("identity_unverified")),
+        "identity is judged before the host is matched"
+    );
 }
 
 #[tokio::test]
@@ -256,51 +238,11 @@ async fn malformed_bodies_and_unquotable_values_are_refused_before_any_connectio
 }
 
 #[tokio::test]
-async fn the_hosts_key_must_be_one_the_credential_allows_before_anything_is_sent() {
-    let dir = tempdir::TempDir::new("storm-place-hostkey").unwrap();
-    let (f, session) = running_fixture(dir.path()).await;
-    let sshd = fake_sshd().await;
-    make(&f, "API_KEY", serde_json::json!({"kind": "global"})).await;
-    let at = format!("[127.0.0.1]:{}", sshd.port);
-    ssh_cred(
-        &f,
-        "WRONG_KEY",
-        serde_json::json!({"kind": "global"}),
-        vec![pub_line(OTHER_PUB, &at)],
-    )
-    .await;
-    let (status, out) = place(&f, &session, "API_KEY", body(sshd.port)).await;
-    assert_eq!(
-        (status, out["error"].as_str()),
-        (StatusCode::FORBIDDEN, Some("host_key_not_allowed")),
-        "{out}"
-    );
-    ssh_cred(
-        &f,
-        "RIGHT_KEY",
-        serde_json::json!({"kind": "global"}),
-        vec![pub_line(HOST_PUB, &at)],
-    )
-    .await;
-    let mut named = body(sshd.port);
-    named["with"] = "RIGHT_KEY".into();
-    let (status, out) = place(&f, &session, "API_KEY", named).await;
-    assert_eq!(
-        (status, out["error"].as_str()),
-        (StatusCode::BAD_GATEWAY, Some("auth_failed")),
-        "{out}"
-    );
-    assert_clean(&f).await;
-    assert!(
-        refusals(&f.state)
-            .await
-            .iter()
-            .any(|d| d.contains("host_key_not_allowed"))
-    );
-}
-
-#[tokio::test]
 async fn an_unreachable_host_and_a_flood_are_refused() {
+    if crate::gateway::ssh_place::find_ssh().is_none() {
+        eprintln!("skipped: no ssh client on this box");
+        return;
+    }
     let dir = tempdir::TempDir::new("storm-place-flood").unwrap();
     let (f, session) = running_fixture(dir.path()).await;
     let port = closed_port();

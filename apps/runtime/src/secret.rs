@@ -49,6 +49,7 @@ const SERVER_CODES: &[&str] = &[
     "set_partly_out_of_scope",
     "generate_limit",
     "no_ssh_credential",
+    "ssh_client_missing",
     "host_key_not_allowed",
     "connect_failed",
     "auth_failed",
@@ -430,6 +431,9 @@ fn execute(command: Command) -> Result<i32, Failure> {
             match request(op)? {
                 Answer::Placed { placed } => {
                     println!("{}", placed.line(&name, &target, &var));
+                    if let Some(warning) = &placed.warning {
+                        eprintln!("storm-runtime secret: warning: {warning}");
+                    }
                     Ok(0)
                 }
                 _ => Err(Failure::local(
@@ -668,18 +672,27 @@ pub struct Placed {
     pub created: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl Placed {
     /// The one line the CLI prints; it has no value to print.
     pub fn line(&self, name: &str, target: &Target, var: &str) -> String {
         let at = format!("{}:{}", target.host, target.path);
+        let unverified = if self.status == "placed_unverified" {
+            ", could not be read back: the file is over 1 MiB"
+        } else {
+            ""
+        };
         match (self.status.as_str(), &self.backup_path) {
             ("unchanged", _) => {
                 format!("unchanged {name} as {var} in {at} (it already had that value)")
             }
-            (_, Some(backup)) => format!("placed {name} as {var} in {at} (backup: {backup})"),
-            _ => format!("placed {name} as {var} in {at} (new file, no backup)"),
+            (_, Some(backup)) => {
+                format!("placed {name} as {var} in {at} (backup: {backup}{unverified})")
+            }
+            _ => format!("placed {name} as {var} in {at} (new file, no backup{unverified})"),
         }
     }
 }
@@ -1314,6 +1327,7 @@ mod tests {
             status: status.into(),
             created: backup.is_none(),
             backup_path: backup.map(String::from),
+            warning: None,
         };
         assert_eq!(
             placed("placed", Some("/srv/.env.storm-bak-1")).line("K", &target, "V"),

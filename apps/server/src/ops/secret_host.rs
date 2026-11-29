@@ -41,6 +41,7 @@ struct Ledger {
     used: HashSet<(String, String)>,
     refusals: HashMap<String, (Instant, u32)>,
     places: HashMap<String, (Instant, u32)>,
+    destinations: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// What the pull routes remember: which credentials a session already used
@@ -61,6 +62,23 @@ impl Guard {
             g.used.clear();
         }
         g.used.insert((session.to_string(), credential.to_string()))
+    }
+
+    /// The lock one destination's placements take turns on, so two writes to
+    /// one file never interleave. Idle entries are dropped when the table fills.
+    pub(super) fn destination_lock(
+        &self,
+        destination: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.ledger();
+        if g.destinations.len() >= MAX_TRACKED {
+            g.destinations
+                .retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+        }
+        g.destinations
+            .entry(destination.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Counts one placement; `false` once the window's allowance is spent.
@@ -175,6 +193,7 @@ fn reason_text(code: &str) -> &'static str {
         "remote_failed" => "the write on the host failed",
         "value_unquotable" => "the value cannot be written with that --quote",
         "bad_target" => "not a user@host[:port]:/absolute/path target",
+        "ssh_client_missing" => "this Storm server has no ssh client installed (openssh-client)",
         "rate_limited" => "too many placements from this session; try again in a minute",
         _ => "refused",
     }
@@ -265,7 +284,7 @@ pub struct PulledSet {
     pub members: Vec<Pulled>,
 }
 
-async fn used(state: &Shared, host: &Host, entered: &Entered, row: &Row) {
+pub(super) async fn used(state: &Shared, host: &Host, entered: &Entered, row: &Row) {
     if !state
         .gateway
         .secret_guard
