@@ -1864,7 +1864,7 @@ mod tests {
             ED_PUB.trim().to_string(),
             format!(
                 "h.example ssh-ed25519-cert-v01@openssh.com {}",
-                ED_PUB.trim().split_whitespace().nth(1).unwrap()
+                ED_PUB.split_whitespace().nth(1).unwrap()
             ),
             format!("* {}", ED_PUB.trim()),
             format!("*,?? {}", ED_PUB.trim()),
