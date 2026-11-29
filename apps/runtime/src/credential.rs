@@ -130,7 +130,7 @@ impl Drop for SecretOsString {
     }
 }
 
-fn wipe(bytes: &mut [u8]) {
+pub(crate) fn wipe(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid, aligned, exclusive reference.
         unsafe { std::ptr::write_volatile(b, 0) };

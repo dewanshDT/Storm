@@ -165,6 +165,10 @@ impl crate::ssh_agent::Backend for SshBackend {
                     self.session
                 ))
                 .bearer_auth(token)
+                .header(
+                    crate::secret::IDENTITY_HEADER,
+                    self.host.credential_identity(),
+                )
                 .timeout(SSH_TIMEOUT)
                 .send()
                 .await
@@ -210,10 +214,11 @@ impl crate::ssh_agent::Backend for SshBackend {
             });
             let response = self
                 .host
-                .post_for_response(
+                .post_with_identity(
                     &format!("/v1/runtime/sessions/{}/credentials/ssh/sign", self.session),
                     &body,
                     Some(SSH_TIMEOUT),
+                    self.host.credential_identity(),
                 )
                 .await
                 .map_err(|_| "unreachable".to_string())?;
@@ -465,6 +470,9 @@ struct Envelope {
 /// The runtime's side of one session: where its output lands and how it ended.
 struct Events {
     ring: Mutex<Scrollback>,
+    /// Secrets the host handed this session, cut from its output (165-4).
+    redactor: Mutex<crate::output_redact::Redactor>,
+    redact_watch: AtomicBool,
     ended: Mutex<Option<SessionEnd>>,
     wake: Notify,
     title: Mutex<TitleObserver>,
@@ -661,6 +669,8 @@ impl Events {
     fn new(ring: usize, titles: bool, hooks: crate::harness::Hooks, spawned: bool) -> Self {
         Self {
             ring: Mutex::new(Scrollback::new(ring)),
+            redactor: Mutex::default(),
+            redact_watch: AtomicBool::new(false),
             ended: Mutex::new(None),
             wake: Notify::new(),
             title: Mutex::new(TitleObserver::default()),
@@ -798,8 +808,51 @@ async fn type_when_ready(s: Arc<HostSession>, text: String) {
     }
 }
 
-impl SessionEvents for Events {
-    fn output(&self, bytes: &[u8]) {
+impl Events {
+    /// Starts redacting values the host delivered for this session, and
+    /// releases held-back output once the stream goes idle.
+    fn redact(self: &Arc<Self>, values: &[(&str, &[u8])]) {
+        {
+            let mut redactor = self.redactor.lock().unwrap();
+            for (name, value) in values {
+                redactor.add(name, value);
+            }
+        }
+        if !self.redact_watch.swap(true, Ordering::SeqCst) {
+            let events = self.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    tick.tick().await;
+                    let redactor = &mut *events.redactor.lock().unwrap();
+                    let out = redactor.flush_if_idle(Instant::now());
+                    if !out.is_empty() {
+                        events.deliver(&out);
+                    }
+                    if events.ended.lock().unwrap().is_some() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    /// A text bound for the server (a result, what a child said, a denied
+    /// command) with the session's delivered secrets cut out of it.
+    fn scrub(&self, text: &str) -> String {
+        self.redactor.lock().unwrap().scrub(text)
+    }
+
+    /// Releases what redaction was holding back, at the end of the output.
+    fn flush_redacted(&self) {
+        let mut redactor = self.redactor.lock().unwrap();
+        let out = redactor.flush();
+        if !out.is_empty() {
+            self.deliver(&out);
+        }
+    }
+
+    fn deliver(&self, bytes: &[u8]) {
         if let Some(program) = &self.program {
             // Before the ring: the reply is queued ahead of anything a client
             // could send for a query in these bytes.
@@ -823,14 +876,31 @@ impl SessionEvents for Events {
         self.ring.lock().unwrap().append(bytes);
         self.wake.notify_one();
     }
+}
+
+impl SessionEvents for Events {
+    fn output(&self, bytes: &[u8]) {
+        // The lock is held through delivery so a flush never overtakes it.
+        let mut redactor = self.redactor.lock().unwrap();
+        if redactor.is_active() || redactor.has_tail() {
+            let out = redactor.feed(bytes);
+            if !out.is_empty() {
+                self.deliver(&out);
+            }
+        } else {
+            self.deliver(bytes);
+        }
+    }
 
     fn ended(&self, end: SessionEnd) {
+        self.flush_redacted();
         *self.ended.lock().unwrap() = Some(end);
         self.gone.send_replace(true);
         self.wake.notify_one();
     }
 
     fn draining(&self) {
+        self.flush_redacted();
         self.draining.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }
@@ -945,6 +1015,9 @@ pub struct Host {
     /// Refused connections, for the tests to see what the audit line said.
     #[cfg(test)]
     refused: Mutex<Vec<(String, &'static str, &'static str)>>,
+    /// Tests: what `credential_identity` says, whatever the host is.
+    #[cfg(test)]
+    credential_identity_forced: Mutex<Option<bool>>,
     opencode_settings: Option<serde_json::Value>,
     /// Set once by [`Host::shutdown`]: from then on nothing is posted, so an
     /// ending the shutdown caused never reaches the server as `stopped`.
@@ -973,6 +1046,9 @@ pub struct Host {
     /// Each session's own ssh-agent's accept loop (decision 165-3).
     #[cfg(unix)]
     ssh_agents: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Each session's own handle for `storm-runtime secret` (decision 165-4):
+    /// every session has one, whatever its agent.
+    secret_handles: Mutex<HashMap<String, (String, Arc<Events>)>>,
     /// Each live spawned child's own workspace directory (137-1), reported
     /// in `workspace_paths` under the name its record has (137-2).
     child_paths: Mutex<HashMap<String, PathBuf>>,
@@ -1084,10 +1160,13 @@ impl Host {
             session_sockets: Mutex::new(HashMap::new()),
             #[cfg(unix)]
             ssh_agents: Mutex::new(HashMap::new()),
+            secret_handles: Mutex::new(HashMap::new()),
             child_paths: Mutex::new(HashMap::new()),
             refusals_reported: Mutex::new((Instant::now(), 0)),
             #[cfg(test)]
             refused: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            credential_identity_forced: Mutex::new(None),
             opencode_settings,
             shutting_down: AtomicBool::new(false),
             starting: Mutex::new(HashMap::new()),
@@ -1241,7 +1320,9 @@ impl Host {
         // (decision 165-3). Unix only: no capability is said elsewhere.
         #[cfg(unix)]
         {
-            caps["credentials"] = json!([crate::credential::SSH]);
+            let mut kinds = vec![crate::credential::SSH];
+            kinds.extend(crate::secret::capabilities());
+            caps["credentials"] = json!(kinds);
         }
         // It carries `child.workspace` to the helper (decision 137-3). Only
         // an isolated host has child workspaces; every other host's bytes
@@ -1787,6 +1868,29 @@ impl Host {
         body: &(impl serde::Serialize + ?Sized),
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response> {
+        self.post_as(path, body, timeout, None).await
+    }
+
+    /// A post that says whether this host can prove who connects to a
+    /// session's socket (the server serves workspace-scoped credentials only
+    /// then).
+    async fn post_with_identity(
+        &self,
+        path: &str,
+        body: &(impl serde::Serialize + ?Sized),
+        timeout: Option<Duration>,
+        identity: &str,
+    ) -> Result<reqwest::Response> {
+        self.post_as(path, body, timeout, Some(identity)).await
+    }
+
+    async fn post_as(
+        &self,
+        path: &str,
+        body: &(impl serde::Serialize + ?Sized),
+        timeout: Option<Duration>,
+        identity: Option<&str>,
+    ) -> Result<reqwest::Response> {
         if self.shutting_down.load(Ordering::SeqCst) {
             bail!("shutting down");
         }
@@ -1802,6 +1906,9 @@ impl Host {
             .post(format!("{}{path}", self.client.base()))
             .bearer_auth(token)
             .json(body);
+        if let Some(identity) = identity {
+            request = request.header(crate::secret::IDENTITY_HEADER, identity);
+        }
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
@@ -2714,6 +2821,9 @@ impl Host {
                 }
             }
         }
+        if crate::secret::capabilities().contains(&crate::secret::CAPABILITY) {
+            self.secret_launch(&id, &events, &mut launch.env);
+        }
         if let Some((_, token)) = synced {
             launch
                 .env_remove
@@ -3454,6 +3564,28 @@ impl Host {
             .insert(session.to_string(), task.abort_handle());
     }
 
+    /// Gives the session its own handle and the socket to use it on, for
+    /// `storm-runtime secret`. The handle is the session's alone and is
+    /// forgotten with it.
+    fn secret_launch(
+        &self,
+        session: &str,
+        events: &Arc<Events>,
+        env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) {
+        let handle = crate::mcp::new_handle();
+        self.secret_handles
+            .lock()
+            .unwrap()
+            .insert(handle.clone(), (session.to_string(), events.clone()));
+        env.retain(|(k, _)| k != crate::mcp::SOCKET_ENV);
+        env.push((crate::secret::HANDLE_ENV.into(), handle.into()));
+        env.push((
+            crate::mcp::SOCKET_ENV.into(),
+            self.socket_address_for(session).into_os_string(),
+        ));
+    }
+
     /// A synced session's settings pins and its token, pulled for this one
     /// launch while the session is `starting` (AM71).
     async fn synced_login(
@@ -3577,6 +3709,10 @@ impl Host {
         }
         self.child_paths.lock().unwrap().remove(session);
         self.handles.forget_session(session);
+        self.secret_handles
+            .lock()
+            .unwrap()
+            .retain(|_, (s, _)| s != session);
         self.leaders.lock().unwrap().remove(session);
         self.harness_handles
             .lock()
@@ -3877,6 +4013,7 @@ impl Host {
             }
             text.truncate(end);
         }
+        let text = events.scrub(&text);
         let mut body = json!({"text": text, "source": crate::harness::PROVIDER_HOOK});
         if let Some(usage) = report.usage {
             body["usage"] = json!(usage);
@@ -3913,6 +4050,7 @@ impl Host {
             .chars()
             .take(crate::harness::MAX_DENIAL_DETAIL)
             .collect();
+        let detail = events.scrub(&detail);
         tracing::info!(%session, %tool, "a child's tool call was denied");
         let _ = self
             .post(
@@ -3933,6 +4071,7 @@ impl Host {
         let mut said: Vec<String> = said
             .iter()
             .filter_map(|t| crate::harness::said_text(t))
+            .map(|t| events.scrub(&t))
             .collect();
         if said.len() > crate::harness::MAX_SAID_PER_REPORT {
             said.drain(..said.len() - crate::harness::MAX_SAID_PER_REPORT);
@@ -4118,6 +4257,151 @@ impl Host {
         }
     }
 
+    /// The session a `secret` command's handle names, with its events: its
+    /// own secret handle, else its harness handle or its MCP one.
+    fn secret_session(&self, handle: &str) -> Option<(String, Arc<Events>)> {
+        if let Some((session, events)) = self.secret_handles.lock().unwrap().get(handle) {
+            return Some((session.clone(), events.clone()));
+        }
+        if let Some((session, _, events)) = self.harness_handles.lock().unwrap().get(handle) {
+            return Some((session.clone(), events.clone()));
+        }
+        let session = self.handles.session_of(handle)?;
+        let events = self.sessions.lock().unwrap().get(&session)?.events.clone();
+        Some((session, events))
+    }
+
+    /// `storm-runtime secret …` (decision 165-4): pulls the value from the
+    /// server for this session, starts redacting it from the session's
+    /// output, and answers on the local socket. Nothing here logs a value.
+    async fn secret_requested(
+        &self,
+        request: crate::secret::SecretLine,
+        peer: Peer,
+        mut write: tokio::io::WriteHalf<crate::platform::ipc::Stream>,
+    ) {
+        use crate::secret::{Answer, ErrorBody, Op, PullError};
+        use tokio::io::AsyncWriteExt;
+        let refuse = |code: &str, message: &str| ErrorBody {
+            code: code.into(),
+            name: None,
+            message: Some(message.into()),
+        };
+        let answer = 'answer: {
+            let Some((session, events)) = self.secret_session(&request.handle) else {
+                break 'answer Answer::Refused {
+                    storm_error: "not_granted".into(),
+                };
+            };
+            if !self.admit(peer, &session, "secret").await {
+                break 'answer Answer::Refused {
+                    storm_error: "identity_mismatch".into(),
+                };
+            }
+            if !*self.link_up.borrow() {
+                break 'answer Answer::Error {
+                    error: PullError::Unreachable.into_body(None),
+                };
+            }
+            let Some(token) = self.token.read().await.clone() else {
+                break 'answer Answer::Error {
+                    error: refuse("storm_unreachable", "this host has no token yet"),
+                };
+            };
+            if let Err(error) = crate::secret::validate(&request.secret) {
+                break 'answer Answer::Error { error };
+            }
+            let identity = self.credential_identity();
+            let server = crate::secret::Server {
+                http: self.client.http(),
+                base: self.client.base(),
+                token: &token,
+                session: &session,
+                identity,
+            };
+            let reauth = &self.reauth;
+            match &request.secret {
+                Op::Get { names } => match crate::secret::pull_many(&server, names, reauth).await {
+                    Ok(values) => {
+                        Self::redact_delivered(&events, &values);
+                        Answer::Values { values }
+                    }
+                    Err((name, e)) => Answer::Error {
+                        error: e.into_body(Some(&name)),
+                    },
+                },
+                Op::GetSet { set } => match crate::secret::pull_set(&server, set, reauth).await {
+                    Ok(values) => {
+                        Self::redact_delivered(&events, &values);
+                        Answer::Values { values }
+                    }
+                    Err(e) => Answer::Error {
+                        error: e.into_body(Some(set)),
+                    },
+                },
+                // Made workspace-scoped, which this host would not serve.
+                Op::Generate { name, .. } if identity == crate::secret::IDENTITY_UNVERIFIED => {
+                    Answer::Error {
+                        error: crate::secret::ErrorBody {
+                            code: "identity_unverified".into(),
+                            name: Some(name.clone()),
+                            message: Some(crate::secret::IDENTITY_TEXT.into()),
+                        },
+                    }
+                }
+                op @ Op::Generate { name, .. } => {
+                    match crate::secret::generate(&server, op, reauth).await {
+                        Ok(created) => Answer::Created { created },
+                        Err(e) => Answer::Error {
+                            error: e.into_body(Some(name)),
+                        },
+                    }
+                }
+            }
+        };
+        // Sized for the worst escaping, so growing never leaves an unwiped copy.
+        let capacity = match &answer {
+            Answer::Values { values } => values
+                .iter()
+                .map(|v| v.value.expose().len() * 6 + 128)
+                .sum(),
+            _ => 0,
+        } + 1024;
+        let mut bytes = Vec::with_capacity(capacity);
+        let _ = serde_json::to_writer(&mut bytes, &answer);
+        bytes.push(b'\n');
+        let _ = write.write_all(&bytes).await;
+        crate::credential::wipe(&mut bytes);
+    }
+
+    /// Whether a connector to a session's socket is proved to be the
+    /// session's own: an isolated session's own socket and uid, or a
+    /// verified process identity. Otherwise a stolen handle would be as good
+    /// as the session, so the server serves nothing scoped to a workspace.
+    fn credential_identity(&self) -> &'static str {
+        #[cfg(test)]
+        if let Some(forced) = *self.credential_identity_forced.lock().unwrap() {
+            return if forced {
+                crate::secret::IDENTITY_VERIFIED
+            } else {
+                crate::secret::IDENTITY_UNVERIFIED
+            };
+        }
+        if self.config.isolated() || self.peer_identity.verified() {
+            crate::secret::IDENTITY_VERIFIED
+        } else {
+            crate::secret::IDENTITY_UNVERIFIED
+        }
+    }
+
+    fn redact_delivered(events: &Arc<Events>, values: &[crate::secret::Named]) {
+        let exposed: Vec<(&str, &[u8])> = values
+            .iter()
+            .map(|v| (v.name.as_str(), v.value.expose().as_encoded_bytes()))
+            .collect();
+        events.redact(&exposed);
+    }
+
     /// One bridge connection: a message to forward, or a subscription.
     /// `via` is the session whose own socket it came in on (136i), or none
     /// for the host's shared one.
@@ -4171,6 +4455,9 @@ impl Host {
         }
         if let Ok(report) = serde_json::from_str::<crate::harness::WakeLine>(&line) {
             return self.waiter(report, peer, write).await;
+        }
+        if let Ok(request) = serde_json::from_str::<crate::secret::SecretLine>(&line) {
+            return self.secret_requested(request, peer, write).await;
         }
         let Ok(request) = serde_json::from_str::<crate::mcp::BridgeLine>(&line) else {
             return;
@@ -8944,7 +9231,7 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
     async fn an_ssh_start_gets_its_own_agent_socket_and_an_old_start_none() {
         use std::os::unix::fs::PermissionsExt;
         let (host, _seen, state, roots) = synced_host(&[]).await;
-        assert_eq!(host.capabilities()["credentials"], json!(["ssh"]));
+        assert_eq!(host.capabilities()["credentials"], json!(["ssh", "secret"]));
         let mut asked = synced_start("ags_SSH", "claude-code", None);
         if let Command::Start { credentials, .. } = &mut asked {
             *credentials = Some(StartCredentials { ssh: true });
@@ -10671,5 +10958,11 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
             .unwrap();
         assert_eq!(hello["sessions"][0]["terminal_scheme_report"], false);
         host.shutdown(Duration::from_millis(200)).await;
+    }
+
+    #[cfg(unix)]
+    mod secret_tests {
+        use super::*;
+        include!("secret_tests.rs");
     }
 }

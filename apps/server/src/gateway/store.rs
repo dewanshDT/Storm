@@ -221,6 +221,15 @@ const SCHEMA: &str = "
         updated_at    TEXT NOT NULL
     );
 
+    -- Who made a credential when an agent session did (165-4's generate):
+    -- the session, its root ancestor (the cap counts per root) and its host.
+    CREATE TABLE IF NOT EXISTS user_credential_creators (
+        credential_id TEXT PRIMARY KEY,
+        session       TEXT NOT NULL,
+        root_session  TEXT NOT NULL,
+        host          TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS user_credential_scope (
         credential_id TEXT NOT NULL,
         entry         TEXT NOT NULL,
@@ -1257,6 +1266,7 @@ mod tests {
             "plugin_suggestion_dismissals",
             "provider_credential_hosts",
             "provider_credentials",
+            "user_credential_creators",
             "user_credential_scope",
             "user_credentials",
         ] {

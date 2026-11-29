@@ -53,7 +53,9 @@ fn view_in(
 ) -> Result<View, Code> {
     let scope = store.user_credential_scope(row).map_err(internal)?;
     let sets = store.sets_containing(&row.id).map_err(internal)?;
-    Ok(View::of(row, scope, sets, keys))
+    let mut view = View::of(row, scope, sets, keys);
+    view.created_by = store.credential_creator(&row.id).map_err(internal)?;
+    Ok(view)
 }
 
 fn view_of(state: &Shared, row: &Row) -> Result<View, Code> {

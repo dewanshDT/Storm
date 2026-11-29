@@ -52,6 +52,7 @@ assets = [
 # blocking threads anyway, and an async runtime in the contract would leak into
 # every provider. The host link brings tokio in slice 4, at its own edge.
 [dependencies]
+aho-corasick = "1.1.5"
 anyhow = "1.0.104"
 blake3 = "1.8.7"
 bytes = "1"

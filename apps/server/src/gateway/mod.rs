@@ -60,6 +60,8 @@ pub struct Gateway {
     pub credentials_unreadable: Mutex<Vec<credentials::Unreadable>>,
     /// What ssh signing has already audited (decision 165-3), in memory.
     pub ssh_ledger: Mutex<ssh_sign::Ledger>,
+    /// What a host's secret pulls remember per session (decision 165-4).
+    pub secret_guard: crate::ops::secret_host::Guard,
 }
 
 /// An RFC 3339 instant `secs` from now, in the same format as
@@ -141,6 +143,7 @@ impl Gateway {
             provider_unreadable: Mutex::new(provider_unreadable),
             credentials_unreadable: Mutex::new(credentials_unreadable),
             ssh_ledger: Mutex::new(ssh_sign::Ledger::default()),
+            secret_guard: Default::default(),
         })
     }
 

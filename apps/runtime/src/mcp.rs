@@ -663,6 +663,11 @@ impl Handles {
             .retain(|_, r| r.session != session);
     }
 
+    /// The session a handle was registered for.
+    pub fn session_of(&self, handle: &str) -> Option<String> {
+        Some(self.by_handle.lock().unwrap().get(handle)?.session.clone())
+    }
+
     /// `(session, connection id)` for a bridge's handle and slug.
     pub fn resolve(&self, handle: &str, slug: &str) -> Option<(String, String)> {
         let map = self.by_handle.lock().unwrap();

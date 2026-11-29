@@ -105,6 +105,39 @@ impl BlockingClient {
         imp::read_line(&mut self.0, max)
     }
 
+    /// Bounds each later read; the line reader then fails with `TimedOut`.
+    #[cfg(unix)]
+    pub fn set_read_timeout(&mut self, limit: Option<std::time::Duration>) {
+        let _ = self.0.set_read_timeout(limit);
+    }
+
+    #[cfg(not(unix))]
+    pub fn set_read_timeout(&mut self, _: Option<std::time::Duration>) {}
+
+    /// One line as raw bytes, without the newline, at most `max` long: for an
+    /// answer that carries a secret, which must not pass through a `String`
+    /// this crate cannot wipe.
+    pub fn read_line_bytes(&mut self, max: usize) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut line = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = self.0.read(&mut chunk)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
+                line.extend_from_slice(&chunk[..end]);
+                chunk.fill(0);
+                return Ok(line);
+            }
+            line.extend_from_slice(&chunk[..n]);
+            if line.len() > max {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+
     /// Waits, up to `limit`, for the host to close the connection. A host
     /// that checks who connected (decision 135) does so after reading the
     /// line, and refuses a connector that has already exited.

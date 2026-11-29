@@ -134,7 +134,7 @@ fn parse_env(v: &Value) -> Result<Option<String>, Code> {
     }
 }
 
-fn parse_description(v: &Value) -> Result<String, Code> {
+pub fn parse_description(v: &Value) -> Result<String, Code> {
     let s = v.as_str().ok_or_else(|| bad("bad_description"))?;
     if s.chars().count() > MAX_DESCRIPTION_CHARS || s.chars().any(|c| c.is_control() && c != '\n') {
         return Err(bad("bad_description"));
@@ -570,7 +570,7 @@ pub struct Generate {
 }
 
 impl Generate {
-    fn parse(v: &Value) -> Result<Self, Code> {
+    pub fn parse(v: &Value) -> Result<Self, Code> {
         let bad_value = || bad("bad_value");
         let map = v.as_object().ok_or_else(bad_value)?;
         if map
@@ -1135,8 +1135,17 @@ pub struct View {
     pub http: Option<HttpBinding>,
     pub readable_by_agents: bool,
     pub sets: Vec<String>,
+    /// The agent session that made it, for a credential it generated.
+    pub created_by: Option<CreatedBy>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// An agent session that made a credential (decision 165-4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreatedBy {
+    pub session: String,
+    pub host: String,
 }
 
 impl View {
@@ -1160,6 +1169,7 @@ impl View {
             http,
             readable_by_agents: row.kind == Kind::Secret.as_str(),
             sets,
+            created_by: None,
             created_at: row.created_at.clone(),
             updated_at: row.updated_at.clone(),
         }
@@ -1503,6 +1513,10 @@ impl GatewayDb {
             "DELETE FROM user_credential_scope WHERE credential_id = ?1",
             params![id],
         )?;
+        tx.execute(
+            "DELETE FROM user_credential_creators WHERE credential_id = ?1",
+            params![id],
+        )?;
         let sets: Vec<String> = tx
             .prepare(
                 "SELECT set_name FROM credential_set_members WHERE credential_id = ?1
@@ -1521,6 +1535,46 @@ impl GatewayDb {
         )?;
         tx.commit()?;
         Ok(Some(sets))
+    }
+
+    pub fn set_credential_creator(
+        &self,
+        id: &str,
+        session: &str,
+        root_session: &str,
+        host: &str,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO user_credential_creators
+             (credential_id, session, root_session, host) VALUES (?1, ?2, ?3, ?4)",
+            params![id, session, root_session, host],
+        )?;
+        Ok(())
+    }
+
+    pub fn credential_creator(&self, id: &str) -> Result<Option<CreatedBy>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT session, host FROM user_credential_creators WHERE credential_id = ?1",
+                params![id],
+                |r| {
+                    Ok(CreatedBy {
+                        session: r.get(0)?,
+                        host: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// How many credentials sessions under `root_session` have made.
+    pub fn created_under_root(&self, root_session: &str) -> Result<u32> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM user_credential_creators WHERE root_session = ?1",
+            params![root_session],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn mark_user_credential_needs_value(&self, id: &str, now: &str) -> Result<bool> {
