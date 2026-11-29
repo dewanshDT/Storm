@@ -237,6 +237,16 @@ pub struct StartCredentials {
     pub ssh: bool,
 }
 
+/// The `start` fields that follow the ones every start has.
+type StartExtras = (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<StartCredentials>,
+);
+
 /// A command from the server (freeze §11.5).
 // One lives per message, briefly: boxing `Start` would buy nothing.
 #[allow(clippy::large_enum_variant)]
@@ -2360,14 +2370,7 @@ impl Host {
         provider_credential: Option<String>,
         model: Option<String>,
         child_of: Option<String>,
-        (permission_mode, spawn, cwd, typed_input, terminal_brightness, credentials): (
-            Option<String>,
-            bool,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<StartCredentials>,
-        ),
+        (permission_mode, spawn, cwd, typed_input, terminal_brightness, credentials): StartExtras,
     ) {
         if !self.start_wanted(&id).await {
             tracing::warn!(session = %id, "Storm no longer wants this start: dropped");
