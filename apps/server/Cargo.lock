@@ -2843,6 +2843,7 @@ dependencies = [
  "vte",
  "walkdir",
  "webpki-roots 1.0.9",
+ "zeroize",
 ]
 
 [[package]]

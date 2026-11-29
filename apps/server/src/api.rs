@@ -23846,7 +23846,12 @@ pub(crate) mod tests {
         }
         for entry in walk(&state.state_dir) {
             let bytes = std::fs::read(&entry).unwrap_or_default();
-            for needle in [CRED_CANARY, "tok-canary-165", "BEGIN OPENSSH PRIVATE KEY"] {
+            for needle in [
+                CRED_CANARY,
+                "tok-canary-165",
+                "pw-canary-1",
+                "BEGIN OPENSSH PRIVATE KEY",
+            ] {
                 assert!(
                     !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
                     "{} holds {needle} in the clear",
@@ -24154,8 +24159,23 @@ pub(crate) mod tests {
         }
         let (status, _) = send(&app, get(CREDS)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let (_, list) = send(&app, get_with_auth(CREDS, &owner)).await;
-        assert_eq!(list["credentials"], serde_json::json!([]));
+        let (_, real) = cred_create(
+            &app,
+            &owner,
+            cred_secret("REAL_ONE", serde_json::json!({"kind": "global"})),
+        )
+        .await;
+        let id = real["id"].as_str().unwrap().to_string();
+        let (status, _) = send(
+            &app,
+            put_json_with_auth(
+                "/v1/credential-sets/real",
+                serde_json::json!({"members": [id]}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
 
         let agent = Actor::Agent {
             session_id: "ses_x".into(),
@@ -24167,39 +24187,54 @@ pub(crate) mod tests {
             key_id: "key_x".into(),
             user_id: "usr_x".into(),
         };
+        use crate::gateway::credentials as gc;
+        let owner_only = |code: &'static str, status: StatusCode| {
+            assert_eq!((code, status), ("owner_only", StatusCode::FORBIDDEN));
+        };
         for actor in [&agent, &key_actor] {
-            assert_eq!(
-                crate::ops::credentials::list(&state, actor)
-                    .await
-                    .unwrap_err()
-                    .status,
-                StatusCode::FORBIDDEN
-            );
-            let body = crate::gateway::credentials::CreateBody::parse(
+            let e = crate::ops::credentials::list(&state, actor)
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
+            let body = gc::CreateBody::parse(
                 cred_secret("NOPE", serde_json::json!({"kind": "global"}))
                     .to_string()
                     .as_bytes(),
                 false,
             )
             .unwrap();
-            assert_eq!(
-                crate::ops::credentials::create(&state, actor, body)
-                    .await
-                    .unwrap_err()
-                    .code,
-                "owner_only"
-            );
-            assert!(
-                crate::ops::credentials::delete(&state, actor, "cred_x")
-                    .await
-                    .is_err()
-            );
-            assert!(
-                crate::ops::credentials::delete_set(&state, actor, "s")
-                    .await
-                    .is_err()
-            );
+            let e = crate::ops::credentials::create(&state, actor, body)
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
+            let value = gc::ValueBody::parse(br#"{"value":"x"}"#).unwrap();
+            let e = crate::ops::credentials::replace_value(&state, actor, &id, value)
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
+            let patch = gc::PatchBody::parse(br#"{"env":"dev"}"#, false).unwrap();
+            let e = crate::ops::credentials::patch(&state, actor, &id, patch)
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
+            let e = crate::ops::credentials::delete(&state, actor, &id)
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
+            let set = gc::SetBody::parse(br#"{"members":[]}"#).unwrap();
+            let e = crate::ops::credentials::put_set(&state, actor, "real", set)
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
+            let e = crate::ops::credentials::delete_set(&state, actor, "real")
+                .await
+                .unwrap_err();
+            owner_only(e.code, e.status);
         }
+        let (_, list) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(list["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(list["credentials"][0]["env"], serde_json::Value::Null);
+        assert_eq!(list["sets"][0]["members"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -24235,7 +24270,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_key_shows_needs_value_and_a_new_value_restores_it() {
+    async fn a_needs_value_row_is_shown_audited_at_boot_and_cleared_by_a_new_value() {
         let dir = tempdir::TempDir::new("storm-cred-needs").unwrap();
         let (app, _, state) = test_router_with_state(dir.path());
         let (_, owner) = owner_bearer(&state).await;
@@ -24246,7 +24281,8 @@ pub(crate) mod tests {
         )
         .await;
         let id = created["id"].as_str().unwrap().to_string();
-        crate::ops::credentials::reconcile(&state).await.unwrap();
+        // The real lost-key path is `gateway::credentials`' own test; here the
+        // row is marked by hand to follow the route and audit half.
         state
             .gateway
             .store
@@ -24406,5 +24442,193 @@ pub(crate) mod tests {
                 .is_err()
         );
         assert!(crate::mcp::ONLY_FOR_AGENTS.contains(&"list_credentials"));
+    }
+
+    #[tokio::test]
+    async fn a_child_started_in_another_workspace_gains_no_workspace_credentials() {
+        let dir = tempdir::TempDir::new("storm-cred-child").unwrap();
+        let mut f = gateway_fixture(dir.path()).await;
+        let mut hello = f.verified_caps(serde_json::json!({"storm": "/w/a", "other": "/w/b"}));
+        hello["workspaces"] = serde_json::json!(["storm", "other"]);
+        hello["identity"] = serde_json::json!({"state": "unavailable", "mechanism": "so_peerpidfd", "reason": "ptrace_scope"});
+        hello["isolation"] =
+            serde_json::json!({"state": "unavailable", "mechanism": null, "reason": "off"});
+        hello["execution"] = serde_json::json!({"account": "dewansh", "isolation": "off"});
+        hello["child_workspaces"] = serde_json::json!(false);
+        hello["credentials"] = serde_json::json!(["secret"]);
+        hello["providers"][3]["available"] = serde_json::json!(true);
+        hello["sessions"] = serde_json::json!([]);
+        let (code, _) = send(
+            &f.app,
+            post_json_with_auth("/v1/runtime/hello", hello, &f.host_bearer),
+        )
+        .await;
+        assert!(code.is_success(), "{code}");
+        let parent = f.launch_on("claude-code").await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        f.initialize(&parent, "storm").await;
+        f.sent();
+
+        for (name, path) in [("IN_A", "/w/a"), ("IN_B", "/w/b")] {
+            let scope = serde_json::json!({"kind": "workspaces", "workspaces": [path]});
+            let (status, _) = cred_create(&f.app, &f.owner_bearer, cred_secret(name, scope)).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        cred_create(
+            &f.app,
+            &f.owner_bearer,
+            cred_secret("EVERYWHERE", serde_json::json!({"kind": "global"})),
+        )
+        .await;
+
+        let names = |f: &GatewayFixture, session: &str| {
+            let agent = Actor::Agent {
+                session_id: session.to_string(),
+                host_id: f.host_id.clone(),
+                user_id: f.owner.clone(),
+                write_vault: None,
+            };
+            let state = f.state.clone();
+            async move {
+                let Ok(out) = crate::ops::credentials::list_for_agent(&state, &agent).await else {
+                    panic!("list_for_agent failed")
+                };
+                out.credentials
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(names(&f, &parent).await, ["EVERYWHERE", "IN_A"]);
+
+        let started = structured(
+            &f.tool(
+                &parent,
+                "start_agent",
+                serde_json::json!({"task": "t", "cwd": "/w/b/x"}),
+            )
+            .await,
+        );
+        assert_eq!(started["state"], "started", "{started}");
+        let escaped = started["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            names(&f, &escaped).await,
+            ["EVERYWHERE"],
+            "a child in /w/b gets neither /w/b's credentials (its parent is not there) nor /w/a's"
+        );
+
+        let started = structured(
+            &f.tool(
+                &parent,
+                "start_agent",
+                serde_json::json!({"task": "t", "cwd": "/w/a/sub"}),
+            )
+            .await,
+        );
+        assert_eq!(started["state"], "started", "{started}");
+        let inside = started["id"].as_str().unwrap().to_string();
+        assert_eq!(names(&f, &inside).await, ["EVERYWHERE", "IN_A"]);
+    }
+
+    #[derive(Clone, Default)]
+    struct CredLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CredLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CredLogs {
+        type Writer = CredLogs;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn managing_credentials_never_logs_a_value() {
+        let dir = tempdir::TempDir::new("storm-cred-logs").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let logs = CredLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (_, made) = cred_create(
+            &app,
+            &owner,
+            cred_secret("LOGGED", serde_json::json!({"kind": "global"})),
+        )
+        .await;
+        let id = made["id"].as_str().unwrap().to_string();
+        cred_create(
+            &app,
+            &owner,
+            serde_json::json!({"name": "KEY", "kind": "ssh", "scope": {"kind": "global"},
+                "value": SSH_KEY_ENC, "passphrase": "pw-canary-1",
+                "ssh": {"allowed_hosts": [format!("h {}", SSH_PUB.trim())]}}),
+        )
+        .await;
+        cred_create(
+            &app,
+            &owner,
+            serde_json::json!({"name": "BAD", "kind": "ssh", "scope": {"kind": "global"},
+                "value": SSH_KEY_ENC, "passphrase": "wrong-pw-canary-1",
+                "ssh": {"allowed_hosts": [format!("h {}", SSH_PUB.trim())]}}),
+        )
+        .await;
+        send(
+            &app,
+            put_json_with_auth(
+                &format!("{CREDS}/{id}/value"),
+                serde_json::json!({"value": format!("{CRED_CANARY}-2")}),
+                &owner,
+            ),
+        )
+        .await;
+        send(&app, get_with_auth(CREDS, &owner)).await;
+        send(&app, delete_with_auth(&format!("{CREDS}/{id}"), &owner)).await;
+        drop(_guard);
+
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_no_canary("the logs", &text);
+        assert!(!text.contains("wrong-pw-canary-1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn emptying_a_missing_set_is_not_found_and_leaves_no_event() {
+        let dir = tempdir::TempDir::new("storm-cred-set-missing").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let (status, body) = send(
+            &app,
+            put_json_with_auth(
+                "/v1/credential-sets/ghost",
+                serde_json::json!({"members": []}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::NOT_FOUND, Some("not_found"))
+        );
+        assert!(
+            !security_events(&state)
+                .await
+                .iter()
+                .any(|(k, _)| k == "credential_set_changed")
+        );
     }
 }

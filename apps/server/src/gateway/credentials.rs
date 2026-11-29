@@ -23,8 +23,11 @@ use super::crypto::{Keyring, Sealed};
 use super::provider::{Code, Secret};
 use super::store::GatewayDb;
 
-/// The AAD's second half: `(id, "user_credential")`.
-pub const SEAL_KIND: &str = "user_credential";
+/// The AAD's second half is `user_credential:<kind>`, so a ciphertext moved
+/// to a row of another kind does not open either.
+pub fn seal_kind(kind: &str) -> String {
+    format!("user_credential:{kind}")
+}
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_SECRET_BYTES: usize = 32 * 1024;
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
@@ -226,15 +229,21 @@ impl Scope {
         }
     }
 
-    /// Whether a session on `host_id` working in `cwd` is in scope. A
-    /// workspace scope needs a cwd that is lexically inside one of its paths.
-    pub fn contains(&self, host_id: &str, cwd: Option<&str>) -> bool {
+    /// Whether a session on `host_id` is in scope. `cwds` are the session's
+    /// own working directory and its root ancestor's: a workspace scope needs
+    /// every one known and lexically inside one of its paths, so a child
+    /// started in another workspace gains nothing its parent lacks.
+    pub fn contains(&self, host_id: &str, cwds: &[Option<&str>]) -> bool {
         match self {
             Self::Global => true,
             Self::Hosts { hosts } => hosts.iter().any(|h| h == host_id),
-            Self::Workspaces { workspaces } => cwd
-                .and_then(normalise_abs)
-                .is_some_and(|c| workspaces.iter().any(|w| within(&c, w))),
+            Self::Workspaces { workspaces } => {
+                !cwds.is_empty()
+                    && cwds.iter().all(|cwd| {
+                        cwd.and_then(normalise_abs)
+                            .is_some_and(|c| workspaces.iter().any(|w| within(&c, w)))
+                    })
+            }
         }
     }
 }
@@ -314,8 +323,9 @@ impl SshBinding {
 }
 
 /// One `known_hosts` line, as `patterns keytype base64`: its comment is
-/// dropped. Markers (`@cert-authority`, `@revoked`) are not supported, and a
-/// pattern that matches every host is refused.
+/// dropped. The host key is the real binding, so patterns are labels:
+/// markers (`@cert-authority`, `@revoked`), wildcards and negation are
+/// refused. Hashed `|1|` entries are fine.
 pub fn known_hosts_line(line: &str) -> Result<String, Code> {
     let bad_binding = || bad("bad_binding");
     let line = line.trim();
@@ -331,8 +341,7 @@ pub fn known_hosts_line(line: &str) -> Result<String, Code> {
         return Err(bad_binding());
     }
     for p in patterns.split(',') {
-        let bare = p.strip_prefix('!').unwrap_or(p);
-        if bare.is_empty() || p.len() > 255 || bare.chars().all(|c| c == '*' || c == '?') {
+        if p.is_empty() || p.len() > 255 || p.contains(['*', '?', '!']) {
             return Err(bad_binding());
         }
     }
@@ -614,20 +623,24 @@ pub enum ValueIn {
 }
 
 impl ValueIn {
-    fn parse(map: &Map<String, Value>) -> Result<Self, Code> {
+    /// Takes `value` / `generate` out of the map, so the secret is moved,
+    /// never cloned.
+    fn parse(map: &mut Map<String, Value>) -> Result<Self, Code> {
         let bad_value = || bad("bad_value");
-        match (map.get("value"), map.get("generate")) {
+        match (map.remove("value"), map.remove("generate")) {
             (Some(_), Some(_)) | (None, None) => Err(bad_value()),
-            (None, Some(g)) => Ok(Self::Generate(Generate::parse(g)?)),
-            (Some(Value::String(s)), None) => Ok(Self::Text(Secret::new(s.clone()))),
-            (Some(Value::Object(o)), None) => {
-                let field = |k: &str| {
-                    o.get(k)
-                        .and_then(Value::as_str)
-                        .map(|s| Secret::new(s.into()))
+            (None, Some(g)) => Ok(Self::Generate(Generate::parse(&g)?)),
+            (Some(Value::String(s)), None) => Ok(Self::Text(Secret::new(s))),
+            (Some(Value::Object(mut o)), None) => {
+                let mut field = |k: &str| match o.remove(k) {
+                    Some(Value::String(s)) => Some(Secret::new(s)),
+                    _ => None,
                 };
-                match (o.len(), field("username"), field("password")) {
-                    (2, Some(username), Some(password)) => Ok(Self::Basic { username, password }),
+                let (username, password) = (field("username"), field("password"));
+                match (username, password, o.is_empty()) {
+                    (Some(username), Some(password), true) => {
+                        Ok(Self::Basic { username, password })
+                    }
                     _ => Err(bad_value()),
                 }
             }
@@ -660,10 +673,8 @@ impl ValueIn {
             }
             (Kind::Ssh, Self::Text(s)) => {
                 let key = import_ssh_key(&s, passphrase)?;
-                let fingerprint = fingerprint(key.public_key.as_bytes());
                 Ok(Prepared {
                     plain: key.pem,
-                    fingerprint,
                     public_key: Some(key.public_key),
                     generated: false,
                 })
@@ -680,7 +691,10 @@ impl ValueIn {
                         if !ok {
                             return Err(bad_value());
                         }
-                        serde_json::json!({"username": username.expose(), "password": password.expose()})
+                        json_secret(&BasicJson {
+                            username: username.expose(),
+                            password: password.expose(),
+                        })?
                     }
                     (
                         AttachKind::Bearer | AttachKind::Header | AttachKind::Query,
@@ -688,22 +702,41 @@ impl ValueIn {
                     ) => {
                         super::connections::validate_static("Authorization", t.expose())
                             .map_err(|_| bad_value())?;
-                        serde_json::json!({"token": t.expose()})
+                        json_secret(&TokenJson { token: t.expose() })?
                     }
                     _ => return Err(bad_value()),
                 };
-                Ok(Prepared::new(Secret::new(json.to_string()), None, false))
+                Ok(Prepared::new(json, None, false))
             }
             _ => Err(bad_value()),
         }
     }
 }
 
+#[derive(serde::Serialize)]
+struct TokenJson<'a> {
+    token: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct BasicJson<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+/// The JSON to seal, built without a `Value` or a second `String` copy: the
+/// buffer is moved into the returned `Secret`, which wipes it on drop.
+fn json_secret<T: Serialize>(value: &T) -> Result<Secret, Code> {
+    let mut bytes =
+        zeroize::Zeroizing::new(serde_json::to_vec(value).map_err(|_| bad("bad_value"))?);
+    let text = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|_| bad("bad_value"))?;
+    Ok(Secret::new(text))
+}
+
 /// A validated value, ready to seal.
 #[derive(Debug)]
 pub struct Prepared {
     pub plain: Secret,
-    pub fingerprint: String,
     pub public_key: Option<String>,
     pub generated: bool,
 }
@@ -711,22 +744,106 @@ pub struct Prepared {
 impl Prepared {
     fn new(plain: Secret, public_key: Option<String>, generated: bool) -> Self {
         Self {
-            fingerprint: fingerprint(plain.expose().as_bytes()),
             plain,
             public_key,
             generated,
         }
     }
 
-    pub fn seal(&self, keys: &Keyring, id: &str) -> Result<Sealed> {
-        keys.seal(id, SEAL_KIND, self.plain.expose().as_bytes())
+    pub fn seal(&self, keys: &Keyring, id: &str, kind: Kind) -> Result<Sealed> {
+        keys.seal(
+            id,
+            &seal_kind(kind.as_str()),
+            self.plain.expose().as_bytes(),
+        )
+    }
+
+    /// An ssh key's fingerprint is over its public key line, which is
+    /// public; every other kind's is keyed (see [`fingerprint`]).
+    pub fn fingerprint(&self, key: &FingerprintKey) -> String {
+        match &self.public_key {
+            Some(public) => fingerprint(key, public.as_bytes()),
+            None => fingerprint(key, self.plain.expose().as_bytes()),
+        }
     }
 }
 
-/// The first 8 hex characters of `blake3(bytes)`: enough to tell two values
-/// apart, no character of the value itself.
-pub fn fingerprint(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex()[..8].to_string()
+pub struct FingerprintKey([u8; 32]);
+
+impl std::fmt::Debug for FingerprintKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FingerprintKey(<redacted>)")
+    }
+}
+
+impl FingerprintKey {
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self([7; 32])
+    }
+}
+
+const FINGERPRINT_META: &str = "credential_fingerprint_key";
+const FINGERPRINT_AAD_ID: &str = "credential_fingerprint";
+const FINGERPRINT_AAD_KIND: &str = "fingerprint_key";
+
+/// The first 8 hex characters of a *keyed* blake3 of the value: a short
+/// unsalted hash of a low-entropy secret would let anyone who reads the
+/// database confirm a guess. The key is random, sealed in `meta`.
+pub fn fingerprint(key: &FingerprintKey, bytes: &[u8]) -> String {
+    blake3::keyed_hash(&key.0, bytes).to_hex()[..8].to_string()
+}
+
+/// The fingerprint key: read from `meta` and opened, or made and sealed
+/// there. A key that no longer opens (its data key is gone) is replaced, as
+/// the values it fingerprinted are gone with it.
+pub fn fingerprint_key(db: &GatewayDb, keys: &Keyring) -> Result<FingerprintKey> {
+    if let Some(stored) = db.meta(FINGERPRINT_META)?
+        && let Ok(sealed) = serde_json::from_str::<StoredSealed>(&stored)
+        && let Ok(plain) = keys.open(FINGERPRINT_AAD_ID, FINGERPRINT_AAD_KIND, &sealed.into())
+        && let Ok(bytes) = <[u8; 32]>::try_from(plain.expose())
+    {
+        return Ok(FingerprintKey(bytes));
+    }
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let sealed = keys.seal(FINGERPRINT_AAD_ID, FINGERPRINT_AAD_KIND, &bytes)?;
+    db.set_meta(
+        FINGERPRINT_META,
+        &serde_json::to_string(&StoredSealed::from(sealed))?,
+    )?;
+    Ok(FingerprintKey(bytes))
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSealed {
+    key_id: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+impl From<Sealed> for StoredSealed {
+    fn from(s: Sealed) -> Self {
+        Self {
+            key_id: s.key_id,
+            nonce: data_encoding::HEXLOWER.encode(&s.nonce),
+            ciphertext: data_encoding::HEXLOWER.encode(&s.ciphertext),
+        }
+    }
+}
+
+impl From<StoredSealed> for Sealed {
+    fn from(s: StoredSealed) -> Self {
+        Self {
+            key_id: s.key_id,
+            nonce: data_encoding::HEXLOWER
+                .decode(s.nonce.as_bytes())
+                .unwrap_or_default(),
+            ciphertext: data_encoding::HEXLOWER
+                .decode(s.ciphertext.as_bytes())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -772,11 +889,11 @@ pub fn import_ssh_key(raw: &Secret, passphrase: Option<&Secret>) -> Result<Impor
     let public_key = public
         .to_openssh()
         .map_err(|_| bad_key("that key's public half could not be derived"))?;
-    let pem = key
+    let mut pem = key
         .to_openssh(ssh_key::LineEnding::LF)
         .map_err(|_| bad_key("that key could not be re-encoded"))?;
     Ok(ImportedKey {
-        pem: Secret::new(pem.to_string()),
+        pem: Secret::new(std::mem::take(&mut *pem)),
         public_key,
     })
 }
@@ -797,10 +914,10 @@ fn only(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), Code> {
     Ok(())
 }
 
-fn passphrase(map: &Map<String, Value>) -> Result<Option<Secret>, Code> {
-    match map.get("passphrase") {
+fn passphrase(map: &mut Map<String, Value>) -> Result<Option<Secret>, Code> {
+    match map.remove("passphrase") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if !s.is_empty() => Ok(Some(Secret::new(s.clone()))),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(Secret::new(s))),
         _ => Err(bad("bad_value")),
     }
 }
@@ -826,7 +943,7 @@ pub struct CreateBody {
 
 impl CreateBody {
     pub fn parse(bytes: &[u8], allow_http: bool) -> Result<Self, Code> {
-        let map = object(bytes)?;
+        let mut map = object(bytes)?;
         only(
             &map,
             &[
@@ -842,6 +959,8 @@ impl CreateBody {
                 "http",
             ],
         )?;
+        let value = ValueIn::parse(&mut map);
+        let passphrase = passphrase(&mut map);
         let name = name_of(map.get("name").ok_or_else(|| bad("bad_name"))?)?;
         let kind = map
             .get("kind")
@@ -859,7 +978,7 @@ impl CreateBody {
             (Kind::Http, None, Some(b)) => Binding::Http(HttpBinding::parse(b, allow_http)?),
             _ => return Err(bad("bad_binding")),
         };
-        let value = ValueIn::parse(&map)?;
+        let (value, passphrase) = (value?, passphrase?);
         Ok(Self {
             name,
             kind,
@@ -867,7 +986,7 @@ impl CreateBody {
             env,
             scope,
             value,
-            passphrase: passphrase(&map)?,
+            passphrase,
             binding,
         })
     }
@@ -882,11 +1001,13 @@ pub struct ValueBody {
 
 impl ValueBody {
     pub fn parse(bytes: &[u8]) -> Result<Self, Code> {
-        let map = object(bytes)?;
+        let mut map = object(bytes)?;
         only(&map, &["value", "generate", "passphrase"])?;
+        let value = ValueIn::parse(&mut map);
+        let passphrase = passphrase(&mut map);
         Ok(Self {
-            value: ValueIn::parse(&map)?,
-            passphrase: passphrase(&map)?,
+            value: value?,
+            passphrase: passphrase?,
         })
     }
 }
@@ -1110,19 +1231,21 @@ pub struct SetInScope {
     pub members: Vec<String>,
 }
 
-/// The usable credentials a session on `host_id` working in `cwd` may use.
-/// Fails closed: a read error is an error, never an empty-looking allow.
+/// The usable credentials a session on `host_id` may use. `cwds` are the
+/// session's own working directory and its root ancestor's (see
+/// [`Scope::contains`]). Fails closed: a read error is an error, never an
+/// empty-looking allow.
 pub fn credentials_in_scope(
     db: &GatewayDb,
     host_id: &str,
-    cwd: Option<&str>,
+    cwds: &[Option<&str>],
 ) -> Result<Vec<InScope>> {
     let mut out = Vec::new();
     for row in db.user_credentials()? {
         let (Some(kind), true) = (row.kind(), row.status == status::ACTIVE) else {
             continue;
         };
-        if db.user_credential_scope(&row)?.contains(host_id, cwd) {
+        if db.user_credential_scope(&row)?.contains(host_id, cwds) {
             out.push(InScope {
                 name: row.name,
                 kind,
@@ -1135,11 +1258,11 @@ pub fn credentials_in_scope(
 }
 
 /// The sets with at least one member in scope, naming only those members.
-pub fn sets_in_scope(db: &GatewayDb, host_id: &str, cwd: Option<&str>) -> Result<Vec<SetInScope>> {
-    let usable: BTreeSet<String> = credentials_in_scope(db, host_id, cwd)?
-        .into_iter()
+pub fn sets_in_scope(db: &GatewayDb, in_scope: &[InScope]) -> Result<Vec<SetInScope>> {
+    let usable: BTreeSet<&str> = in_scope
+        .iter()
         .filter(|c| c.kind == Kind::Secret)
-        .map(|c| c.name)
+        .map(|c| c.name.as_str())
         .collect();
     let names = db.credential_names()?;
     let mut out = Vec::new();
@@ -1148,7 +1271,7 @@ pub fn sets_in_scope(db: &GatewayDb, host_id: &str, cwd: Option<&str>) -> Result
             .members
             .iter()
             .filter_map(|id| names.get(id))
-            .filter(|n| usable.contains(*n))
+            .filter(|n| usable.contains(n.as_str()))
             .cloned()
             .collect();
         if !members.is_empty() {
@@ -1661,7 +1784,7 @@ mod tests {
         let scope = Scope::Workspaces {
             workspaces: vec!["/w/app".into(), "C:/proj".into()],
         };
-        let hit = |cwd: &str| scope.contains("h", Some(cwd));
+        let hit = |cwd: &str| scope.contains("h", &[Some(cwd)]);
         assert!(hit("/w/app"));
         assert!(hit("/w/app/"));
         assert!(hit("/w/app/src/deep"));
@@ -1673,12 +1796,16 @@ mod tests {
         assert!(!hit("w/app"));
         assert!(!hit(""));
         assert!(hit(r"c:\proj\src"));
-        assert!(!scope.contains("h", None));
-        assert!(Scope::Global.contains("h", None));
+        assert!(!scope.contains("h", &[None]));
+        assert!(!scope.contains("h", &[]));
+        assert!(!scope.contains("h", &[Some("/w/app"), None]));
+        assert!(!scope.contains("h", &[Some("/w/app"), Some("/w/lib")]));
+        assert!(scope.contains("h", &[Some("/w/app/a"), Some("/w/app/b")]));
+        assert!(Scope::Global.contains("h", &[None]));
         let hosts = Scope::Hosts {
             hosts: vec!["h1".into()],
         };
-        assert!(hosts.contains("h1", None) && !hosts.contains("h2", Some("/w/app")));
+        assert!(hosts.contains("h1", &[None]) && !hosts.contains("h2", &[Some("/w/app")]));
     }
 
     #[test]
@@ -1725,6 +1852,7 @@ mod tests {
         let line = known_hosts_line(&format!("{}  my comment", host_key_line())).unwrap();
         assert_eq!(line, host_key_line());
         assert!(known_hosts_line(&format!("[h.example]:2222 {}", ED_PUB.trim())).is_ok());
+        assert!(known_hosts_line(&format!("|1|c2FsdA==|aGFzaA== {}", ED_PUB.trim())).is_ok());
         for bad in [
             "".to_string(),
             "github.com".to_string(),
@@ -1733,6 +1861,9 @@ mod tests {
             format!("@cert-authority *.example {}", ED_PUB.trim()),
             format!("* {}", ED_PUB.trim()),
             format!("*,?? {}", ED_PUB.trim()),
+            format!("*.example.com {}", ED_PUB.trim()),
+            format!("git?.example.com {}", ED_PUB.trim()),
+            format!("host,!other {}", ED_PUB.trim()),
             format!("host\nother {}", ED_PUB.trim()),
             format!(
                 "github.com ssh-rsa {}",
@@ -2011,8 +2142,10 @@ mod tests {
             description: String::new(),
             env: None,
             scope_kind: "global".into(),
-            sealed: keys.seal(id, SEAL_KIND, value.as_bytes()).unwrap(),
-            fingerprint: fingerprint(value.as_bytes()),
+            sealed: keys
+                .seal(id, &seal_kind(kind.as_str()), value.as_bytes())
+                .unwrap(),
+            fingerprint: fingerprint(&FingerprintKey::for_test(), value.as_bytes()),
             public_key: None,
             binding: None,
             status: status::ACTIVE.into(),
@@ -2025,20 +2158,49 @@ mod tests {
     fn sealing_round_trips_and_binds_the_row_id() {
         let dir = tempdir::TempDir::new("storm-cred-seal").unwrap();
         let (_, keys) = db(dir.path());
-        let sealed = keys.seal("cred_a", SEAL_KIND, b"CANARY-seal").unwrap();
+        let kind = seal_kind("secret");
+        let sealed = keys.seal("cred_a", &kind, b"CANARY-seal").unwrap();
         assert_eq!(
-            keys.open("cred_a", SEAL_KIND, &sealed).unwrap().expose(),
+            keys.open("cred_a", &kind, &sealed).unwrap().expose(),
             b"CANARY-seal"
         );
         assert!(
-            keys.open("cred_b", SEAL_KIND, &sealed).is_err(),
+            keys.open("cred_b", &kind, &sealed).is_err(),
             "AAD id mismatch"
         );
         assert!(
             keys.open("cred_a", "provider", &sealed).is_err(),
             "AAD kind mismatch"
         );
+        assert!(
+            keys.open("cred_a", &seal_kind("ssh"), &sealed).is_err(),
+            "AAD credential kind mismatch"
+        );
         assert!(!sealed.ciphertext.windows(11).any(|w| w == b"CANARY-seal"));
+    }
+
+    #[test]
+    fn fingerprints_are_keyed_and_the_key_is_persisted_sealed() {
+        let dir = tempdir::TempDir::new("storm-cred-fp").unwrap();
+        let (db, keys) = db(dir.path());
+        let k1 = fingerprint_key(&db, &keys).unwrap();
+        let k2 = fingerprint_key(&db, &keys).unwrap();
+        assert_eq!(k1.0, k2.0, "stable across reads");
+        let plain = blake3::hash(b"hunter2").to_hex()[..8].to_string();
+        let keyed = fingerprint(&k1, b"hunter2");
+        assert_ne!(keyed, plain, "not the unsalted hash");
+        assert_eq!(keyed, fingerprint(&k2, b"hunter2"));
+        assert_ne!(keyed, fingerprint(&FingerprintKey::for_test(), b"hunter2"));
+        let stored = db.meta(FINGERPRINT_META).unwrap().unwrap();
+        assert!(!stored.contains(&data_encoding::HEXLOWER.encode(&k1.0)));
+        drop(db);
+        let again = GatewayDb::open(&dir.path().join("gateway.db")).unwrap();
+        let reloaded = crate::gateway::crypto::load_or_create(dir.path(), None).unwrap();
+        assert_eq!(
+            fingerprint_key(&again, &reloaded.keyring).unwrap().0,
+            k1.0,
+            "survives a restart"
+        );
     }
 
     #[test]
@@ -2129,7 +2291,7 @@ mod tests {
         add("c4", "BROKEN", Scope::Global);
         db.mark_user_credential_needs_value("c4", "t").unwrap();
         let names = |host: &str, cwd: Option<&str>| -> Vec<String> {
-            credentials_in_scope(&db, host, cwd)
+            credentials_in_scope(&db, host, &[cwd])
                 .unwrap()
                 .into_iter()
                 .map(|c| c.name)
@@ -2145,7 +2307,7 @@ mod tests {
 
         db.put_credential_set("pair", &["c2".into(), "c3".into()], "t")
             .unwrap();
-        let sets = sets_in_scope(&db, "h1", None).unwrap();
+        let sets = sets_in_scope(&db, &credentials_in_scope(&db, "h1", &[None]).unwrap()).unwrap();
         assert_eq!(
             sets,
             vec![SetInScope {
@@ -2153,7 +2315,11 @@ mod tests {
                 members: vec!["ON_H1".into()]
             }]
         );
-        assert!(sets_in_scope(&db, "h9", None).unwrap().is_empty());
+        assert!(
+            sets_in_scope(&db, &credentials_in_scope(&db, "h9", &[None]).unwrap())
+                .unwrap()
+                .is_empty()
+        );
 
         let removed = db.remove_user_credential_host("h1").unwrap();
         assert_eq!(removed.len(), 1);

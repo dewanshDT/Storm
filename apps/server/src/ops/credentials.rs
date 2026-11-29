@@ -15,6 +15,10 @@ use crate::gateway::credentials::{
 };
 use crate::gateway::provider::Code;
 
+fn internal(e: impl std::fmt::Display) -> Code {
+    Code::internal_in("credentials", e)
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct Listing {
     pub credentials: Vec<View>,
@@ -42,15 +46,22 @@ fn detail(row: &Row) -> serde_json::Value {
                        "fingerprint": row.fingerprint})
 }
 
+fn view_in(
+    store: &crate::gateway::store::GatewayDb,
+    keys: &crate::gateway::crypto::Keyring,
+    row: &Row,
+) -> Result<View, Code> {
+    let scope = store.user_credential_scope(row).map_err(internal)?;
+    let sets = store.sets_containing(&row.id).map_err(internal)?;
+    Ok(View::of(row, scope, sets, keys))
+}
+
 fn view_of(state: &Shared, row: &Row) -> Result<View, Code> {
-    let store = gateway_store(state);
-    let scope = store.user_credential_scope(row).map_err(Code::internal)?;
-    let sets = store.sets_containing(&row.id).map_err(Code::internal)?;
-    Ok(View::of(row, scope, sets, &state.gateway.keys))
+    view_in(&gateway_store(state), &state.gateway.keys, row)
 }
 
 fn set_view(store: &crate::gateway::store::GatewayDb, set: SetRow) -> Result<SetView, Code> {
-    let names = store.credential_names().map_err(Code::internal)?;
+    let names = store.credential_names().map_err(internal)?;
     Ok(SetView {
         name: set.name,
         members: set
@@ -68,7 +79,7 @@ fn set_view(store: &crate::gateway::store::GatewayDb, set: SetRow) -> Result<Set
 fn check_hosts(auth_db: &crate::auth::AuthDb, scope: &Scope) -> Result<(), Code> {
     if let Scope::Hosts { hosts } = scope {
         for host in hosts {
-            match auth_db.host_by_id(host).map_err(Code::internal)? {
+            match auth_db.host_by_id(host).map_err(internal)? {
                 Some(h) if !h.is_revoked() => {}
                 _ => return Err(cred::unprocessable("unknown_host")),
             }
@@ -81,13 +92,11 @@ pub async fn list(state: &Shared, actor: &Actor) -> Result<Listing, Code> {
     pc_owner_only(actor)?;
     let store = gateway_store(state);
     let mut credentials = Vec::new();
-    for row in store.user_credentials().map_err(Code::internal)? {
-        let scope = store.user_credential_scope(&row).map_err(Code::internal)?;
-        let sets = store.sets_containing(&row.id).map_err(Code::internal)?;
-        credentials.push(View::of(&row, scope, sets, &state.gateway.keys));
+    for row in store.user_credentials().map_err(internal)? {
+        credentials.push(view_in(&store, &state.gateway.keys, &row)?);
     }
     let mut sets = Vec::new();
-    for set in store.credential_sets().map_err(Code::internal)? {
+    for set in store.credential_sets().map_err(internal)? {
         sets.push(set_view(&store, set)?);
     }
     Ok(Listing { credentials, sets })
@@ -102,8 +111,9 @@ pub async fn create(state: &Shared, actor: &Actor, body: CreateBody) -> Result<V
         body.value
             .prepare(body.kind, body.binding.attach(), body.passphrase.as_ref())?;
     let sealed = prepared
-        .seal(&state.gateway.keys, &id)
-        .map_err(Code::internal)?;
+        .seal(&state.gateway.keys, &id, body.kind)
+        .map_err(internal)?;
+    let fingerprint = prepared.fingerprint(&fingerprint_key(state)?);
     let at = now();
     let row = Row {
         id,
@@ -114,7 +124,7 @@ pub async fn create(state: &Shared, actor: &Actor, body: CreateBody) -> Result<V
         env: body.env,
         scope_kind: body.scope.kind_str().into(),
         sealed,
-        fingerprint: prepared.fingerprint.clone(),
+        fingerprint,
         public_key: prepared.public_key.clone(),
         binding: body.binding.to_json(),
         status: status::ACTIVE.into(),
@@ -125,14 +135,14 @@ pub async fn create(state: &Shared, actor: &Actor, body: CreateBody) -> Result<V
         let store = gateway_store(state);
         if store
             .user_credential_by_name(&row.name)
-            .map_err(Code::internal)?
+            .map_err(internal)?
             .is_some()
         {
             return Err(cred::name_taken());
         }
         store
             .insert_user_credential(&row, &body.scope)
-            .map_err(Code::internal)?;
+            .map_err(internal)?;
     }
     record(
         &auth_db,
@@ -154,10 +164,14 @@ pub async fn create(state: &Shared, actor: &Actor, body: CreateBody) -> Result<V
     view_of(state, &row)
 }
 
+fn fingerprint_key(state: &Shared) -> Result<cred::FingerprintKey, Code> {
+    cred::fingerprint_key(&gateway_store(state), &state.gateway.keys).map_err(internal)
+}
+
 fn own_row(state: &Shared, id: &str) -> Result<Row, Code> {
     gateway_store(state)
         .user_credential(id)
-        .map_err(Code::internal)?
+        .map_err(internal)?
         .ok_or_else(cred::not_found)
 }
 
@@ -170,23 +184,21 @@ pub async fn replace_value(
     pc_owner_only(actor)?;
     let auth_db = state.auth_db.lock().await;
     let mut row = own_row(state, id)?;
-    let kind = row
-        .kind()
-        .ok_or_else(|| Code::internal("unknown stored kind"))?;
+    let kind = row.kind().ok_or_else(|| internal("unknown stored kind"))?;
     let binding = row.binding();
     let prepared = body
         .value
         .prepare(kind, binding.attach(), body.passphrase.as_ref())?;
     row.sealed = prepared
-        .seal(&state.gateway.keys, &row.id)
-        .map_err(Code::internal)?;
-    row.fingerprint = prepared.fingerprint.clone();
+        .seal(&state.gateway.keys, &row.id, kind)
+        .map_err(internal)?;
+    row.fingerprint = prepared.fingerprint(&fingerprint_key(state)?);
     row.public_key = prepared.public_key.clone();
     row.status = status::ACTIVE.into();
     row.updated_at = now();
     gateway_store(state)
         .update_user_credential(&row, None)
-        .map_err(Code::internal)?;
+        .map_err(internal)?;
     record(
         &auth_db,
         event::REPLACED,
@@ -211,16 +223,14 @@ pub async fn patch(state: &Shared, actor: &Actor, id: &str, body: PatchBody) -> 
     pc_owner_only(actor)?;
     let auth_db = state.auth_db.lock().await;
     let mut row = own_row(state, id)?;
-    let kind = row
-        .kind()
-        .ok_or_else(|| Code::internal("unknown stored kind"))?;
+    let kind = row.kind().ok_or_else(|| internal("unknown stored kind"))?;
     let mut changed = Vec::new();
     if let Some(name) = body.name
         && name != row.name
     {
         let taken = gateway_store(state)
             .user_credential_by_name(&name)
-            .map_err(Code::internal)?;
+            .map_err(internal)?;
         if taken.is_some() {
             return Err(cred::name_taken());
         }
@@ -274,7 +284,7 @@ pub async fn patch(state: &Shared, actor: &Actor, id: &str, body: PatchBody) -> 
     row.updated_at = now();
     gateway_store(state)
         .update_user_credential(&row, scope.as_ref())
-        .map_err(Code::internal)?;
+        .map_err(internal)?;
     let mut d = detail(&row);
     d["changed"] = serde_json::json!(changed);
     record(
@@ -294,7 +304,7 @@ pub async fn delete(state: &Shared, actor: &Actor, id: &str) -> Result<(), Code>
     let row = own_row(state, id)?;
     let sets = gateway_store(state)
         .delete_user_credential(id)
-        .map_err(Code::internal)?
+        .map_err(internal)?
         .unwrap_or_default();
     let at = now();
     record(
@@ -330,10 +340,13 @@ pub async fn put_set(
     let at = now();
     let view = {
         let store = gateway_store(state);
+        if body.members.is_empty() && store.credential_set(name).map_err(internal)?.is_none() {
+            return Err(cred::not_found());
+        }
         for id in &body.members {
             let row = store
                 .user_credential(id)
-                .map_err(Code::internal)?
+                .map_err(internal)?
                 .ok_or_else(cred::not_found)?;
             if row.kind() != Some(Kind::Secret) {
                 return Err(cred::unprocessable("not_secret_kind"));
@@ -341,9 +354,9 @@ pub async fn put_set(
         }
         let exists = store
             .put_credential_set(name, &body.members, &at)
-            .map_err(Code::internal)?;
+            .map_err(internal)?;
         let set = if exists {
-            store.credential_set(name).map_err(Code::internal)?
+            store.credential_set(name).map_err(internal)?
         } else {
             None
         };
@@ -372,7 +385,7 @@ pub async fn delete_set(state: &Shared, actor: &Actor, name: &str) -> Result<(),
     let auth_db = state.auth_db.lock().await;
     let gone = gateway_store(state)
         .delete_credential_set(name)
-        .map_err(Code::internal)?;
+        .map_err(internal)?;
     if !gone {
         return Err(cred::not_found());
     }
@@ -466,6 +479,30 @@ fn session_cwd(
     caps?.workspace_paths.get(&record.workspace).cloned()
 }
 
+/// What a session may use: its own working directory and its root
+/// ancestor's both bound workspace scopes, so a child started with a `cwd`
+/// in another workspace gains nothing its parent lacks. An unknown cwd (or
+/// an unreadable lineage) leaves workspace scopes out. **Every host-side
+/// check goes through here**, never `credentials_in_scope` directly.
+pub(crate) fn session_in_scope(
+    state: &Shared,
+    session_id: &str,
+    host_id: &str,
+    caps: Option<&crate::agent::Capabilities>,
+) -> anyhow::Result<(Vec<cred::InScope>, Vec<cred::SetInScope>)> {
+    let mut cwds = vec![session_cwd(state, session_id, caps)];
+    match state.agent.root_session(session_id) {
+        Ok(root) if root != session_id => cwds.push(session_cwd(state, &root, caps)),
+        Ok(_) => {}
+        Err(_) => cwds.push(None),
+    }
+    let cwds: Vec<Option<&str>> = cwds.iter().map(Option::as_deref).collect();
+    let store = gateway_store(state);
+    let found = cred::credentials_in_scope(&store, host_id, &cwds)?;
+    let sets = cred::sets_in_scope(&store, &found)?;
+    Ok((found, sets))
+}
+
 /// The `list_credentials` tool: what is in scope for the calling session.
 pub async fn list_for_agent(state: &Shared, actor: &Actor) -> ApiResult<AgentCredentials> {
     let Actor::Agent {
@@ -480,18 +517,12 @@ pub async fn list_for_agent(state: &Shared, actor: &Actor) -> ApiResult<AgentCre
         ));
     };
     let caps = state.agent.host_live(host_id).capabilities;
-    let cwd = session_cwd(state, session_id, caps.as_ref());
     let has = |kind: Kind| {
         caps.as_ref()
             .is_some_and(|c| c.credentials.iter().any(|k| k == kind.as_str()))
     };
-    let (found, sets) = {
-        let store = gateway_store(state);
-        (
-            cred::credentials_in_scope(&store, host_id, cwd.as_deref()).map_err(super::internal)?,
-            cred::sets_in_scope(&store, host_id, cwd.as_deref()).map_err(super::internal)?,
-        )
-    };
+    let (found, sets) =
+        session_in_scope(state, session_id, host_id, caps.as_ref()).map_err(super::internal)?;
     Ok(AgentCredentials {
         credentials: found
             .into_iter()

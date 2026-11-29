@@ -3007,6 +3007,11 @@ impl AgentManager {
         Ok((r.id, id))
     }
 
+    /// The top of `session_id`'s spawn tree: itself when no agent started it.
+    pub fn root_session(&self, session_id: &str) -> Result<String> {
+        Ok(self.store.lock().unwrap().lineage(session_id)?.root_session)
+    }
+
     pub fn launch_of(&self, session_id: &str) -> Result<Option<LaunchRecord>> {
         self.store.lock().unwrap().launch(session_id)
     }
