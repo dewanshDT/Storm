@@ -240,6 +240,26 @@ impl crate::ssh_agent::Backend for SshBackend {
 pub struct StartCredentials {
     #[serde(default)]
     pub ssh: bool,
+    /// The http credentials in scope, by name (decision 165-6).
+    #[serde(default)]
+    pub http: Vec<String>,
+}
+
+/// What the loopback broker presents to the server as this host.
+struct BrokerAuth(Arc<Host>);
+
+impl crate::http_broker::Auth for BrokerAuth {
+    fn token(&self) -> crate::http_broker::BoxFuture<'_, Option<String>> {
+        Box::pin(async move { self.0.token.read().await.clone() })
+    }
+
+    fn unauthorized(&self) {
+        self.0.reauth.notify_one();
+    }
+
+    fn identity_verified(&self) -> bool {
+        self.0.credential_identity() == crate::secret::IDENTITY_VERIFIED
+    }
 }
 
 /// The `start` fields that follow the ones every start has.
@@ -1049,6 +1069,8 @@ pub struct Host {
     /// Each session's own handle for `storm-runtime secret` (decision 165-4):
     /// every session has one, whatever its agent.
     secret_handles: Mutex<HashMap<String, (String, Arc<Events>)>>,
+    /// Each session's loopback HTTP broker (decision 165-6).
+    http_brokers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// Each live spawned child's own workspace directory (137-1), reported
     /// in `workspace_paths` under the name its record has (137-2).
     child_paths: Mutex<HashMap<String, PathBuf>>,
@@ -1161,6 +1183,7 @@ impl Host {
             #[cfg(unix)]
             ssh_agents: Mutex::new(HashMap::new()),
             secret_handles: Mutex::new(HashMap::new()),
+            http_brokers: Mutex::new(HashMap::new()),
             child_paths: Mutex::new(HashMap::new()),
             refusals_reported: Mutex::new((Instant::now(), 0)),
             #[cfg(test)]
@@ -1322,6 +1345,11 @@ impl Host {
         {
             let mut kinds = vec![crate::credential::SSH];
             kinds.extend(crate::secret::capabilities());
+            // Its sessions' loopback is its own: an isolated session has a
+            // network namespace the broker's port is not in.
+            if !self.config.isolated() {
+                kinds.push(crate::credential::HTTP);
+            }
             caps["credentials"] = json!(kinds);
         }
         // It carries `child.workspace` to the helper (decision 137-3). Only
@@ -2837,6 +2865,13 @@ impl Host {
         if credentials.as_ref().is_some_and(|c| c.ssh) {
             self.clone().ssh_agent(&id, &mut launch, isolated);
         }
+        if let Some(c) = credentials.as_ref().filter(|c| !c.http.is_empty()) {
+            if isolated {
+                tracing::warn!(session = %id, "no http credential broker on an isolated host");
+            } else {
+                self.clone().http_broker(&id, &mut launch, &c.http);
+            }
+        }
         launch.child_of = child_of.clone();
         if isolated {
             launch
@@ -3587,6 +3622,46 @@ impl Host {
         ));
     }
 
+    /// The session's loopback HTTP broker (decision 165-6): one base URL in
+    /// its environment for each credential named. A failure is logged and
+    /// the session starts without them.
+    fn http_broker(
+        self: Arc<Self>,
+        session: &str,
+        launch: &mut crate::provider::LaunchExtras,
+        names: &[String],
+    ) {
+        let (listener, port) = match crate::http_broker::bind() {
+            Ok(bound) => bound,
+            Err(e) => {
+                tracing::warn!(session, error = %e, "could not bind the credential broker");
+                return;
+            }
+        };
+        let config = match crate::http_broker::Config::new(
+            self.client.base(),
+            session,
+            Arc::new(BrokerAuth(self.clone())),
+        ) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                tracing::warn!(session, error = %e, "could not build the credential broker");
+                return;
+            }
+        };
+        let token = crate::http_broker::new_token();
+        for (name, value) in crate::http_broker::env(port, &token, names) {
+            launch.env.retain(|(k, _)| *k != *name);
+            launch.env_remove.retain(|k| *k != *name);
+            launch.env.push((name.into(), value.into()));
+        }
+        let task = tokio::spawn(crate::http_broker::serve(listener, token, config));
+        self.http_brokers
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), task.abort_handle());
+    }
+
     /// A synced session's settings pins and its token, pulled for this one
     /// launch while the session is `starting` (AM71).
     async fn synced_login(
@@ -3706,6 +3781,9 @@ impl Host {
         }
         #[cfg(unix)]
         if let Some(task) = self.ssh_agents.lock().unwrap().remove(session) {
+            task.abort();
+        }
+        if let Some(task) = self.http_brokers.lock().unwrap().remove(session) {
             task.abort();
         }
         self.child_paths.lock().unwrap().remove(session);
@@ -9240,10 +9318,16 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
     async fn an_ssh_start_gets_its_own_agent_socket_and_an_old_start_none() {
         use std::os::unix::fs::PermissionsExt;
         let (host, _seen, state, roots) = synced_host(&[]).await;
-        assert_eq!(host.capabilities()["credentials"], json!(["ssh", "secret"]));
+        assert_eq!(
+            host.capabilities()["credentials"],
+            json!(["ssh", "secret", "http"])
+        );
         let mut asked = synced_start("ags_SSH", "claude-code", None);
         if let Command::Start { credentials, .. } = &mut asked {
-            *credentials = Some(StartCredentials { ssh: true });
+            *credentials = Some(StartCredentials {
+                ssh: true,
+                http: Vec::new(),
+            });
         }
         host.clone().handle(asked).await;
         host.clone()
@@ -9277,6 +9361,48 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
         host.forget_mcp("ags_SSH");
         assert!(!socket.exists());
         assert!(host.ssh_agents.lock().unwrap().is_empty());
+        host.shutdown(Duration::from_millis(200)).await;
+    }
+
+    /// 165-6: a start naming http credentials gets a loopback broker and a
+    /// base URL for each valid name; an older server's start gets none, and
+    /// the listener goes with the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_http_start_gets_a_broker_base_url_and_an_old_start_none() {
+        let (host, _seen, _state, roots) = synced_host(&[]).await;
+        let mut asked = synced_start("agh_HTTP", "claude-code", None);
+        if let Command::Start { credentials, .. } = &mut asked {
+            *credentials = Some(StartCredentials {
+                ssh: false,
+                http: vec!["GH".into(), "bad/name".into()],
+            });
+        }
+        host.clone().handle(asked).await;
+        host.clone()
+            .handle(synced_start("agh_NONE", "claude-code", None))
+            .await;
+        for id in ["agh_HTTP", "agh_NONE"] {
+            wait_for("the CLI's env", || {
+                recorded(roots.path(), "env", id)
+                    .is_some_and(|e| e.contains("STORM_RUNTIME_SESSION"))
+            })
+            .await;
+        }
+        let env = recorded(roots.path(), "env", "agh_HTTP").unwrap();
+        let line = env
+            .lines()
+            .find(|l| l.starts_with("STORM_CRED_GH="))
+            .unwrap_or_else(|| panic!("{env}"));
+        assert!(
+            line.contains("http://127.0.0.1:") && line.ends_with("/GH"),
+            "{line}"
+        );
+        assert!(!env.contains("STORM_CRED_bad"), "{env}");
+        let none = recorded(roots.path(), "env", "agh_NONE").unwrap();
+        assert!(!none.contains("STORM_CRED_"), "{none}");
+        assert_eq!(host.http_brokers.lock().unwrap().len(), 1);
+        host.forget_mcp("agh_HTTP");
+        assert!(host.http_brokers.lock().unwrap().is_empty());
         host.shutdown(Duration::from_millis(200)).await;
     }
 

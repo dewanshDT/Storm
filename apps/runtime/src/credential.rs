@@ -36,6 +36,8 @@ use serde_json::{Map, Value};
 pub const KIND: &str = "claude_subscription_token";
 /// The credential kind a host advertises for its own ssh-agent (decision 165-3).
 pub const SSH: &str = "ssh";
+/// The kind a host advertises for its loopback HTTP broker (decision 165-6).
+pub const HTTP: &str = "http";
 pub const PROVIDER: &str = "claude-code";
 pub const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub const BASE_URL: &str = "https://api.anthropic.com";

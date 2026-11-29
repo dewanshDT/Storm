@@ -61,7 +61,7 @@ rmcp = { version = "=3.1.2", features = [
 # redirects, timeouts and TLS roots are ours. Same version and TLS choice as
 # apps/runtime: rustls with no default provider, configured with `ring` and
 # the bundled roots in `gateway::upstream`.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream"] }
 webpki-roots = "1.0.9"
 # For rmcp's OAuth stores (decision 81g): its traits are `async_trait`, and
 # `oauth2` is named only for its `TokenResponse` trait, at rmcp's own version.
@@ -131,6 +131,8 @@ hmac = "0.12.1"
 sha1 = "0.10.7"
 ssh-key = { version = "0.6.7", default-features = false, features = ["alloc", "std", "ecdsa", "encryption", "ed25519", "p256", "p384", "p521", "rsa"] }
 rsa = "0.9.10"
+aho-corasick = "1.1.5"
+bytes = "1"
 
 [dev-dependencies]
 tempdir = "0.3.7"

@@ -78,6 +78,7 @@ pub mod fake;
 pub mod fsutil;
 pub mod harness;
 pub mod host;
+pub mod http_broker;
 pub mod identity;
 pub mod install;
 pub mod isolation;

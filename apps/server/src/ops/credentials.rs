@@ -525,11 +525,25 @@ pub async fn list_for_agent(state: &Shared, actor: &Actor) -> ApiResult<AgentCre
     };
     let (found, sets) =
         session_in_scope(state, session_id, host_id, caps.as_ref()).map_err(super::internal)?;
+    let store = gateway_store(state);
+    let first_base = |name: &str| match store.user_credential_by_name(name) {
+        Ok(Some(row)) => match row.binding() {
+            Binding::Http(b) => b.base_urls.into_iter().next(),
+            _ => None,
+        },
+        _ => None,
+    };
     Ok(AgentCredentials {
         credentials: found
             .into_iter()
             .map(|c| AgentCredential {
-                usage: cred::use_hint(c.kind, &c.name, has(c.kind)),
+                usage: match (c.kind, has(c.kind).then(|| first_base(&c.name)).flatten()) {
+                    (Kind::Http, Some(base)) => format!(
+                        "$STORM_CRED_{} is a base URL for {base}; send requests to it and Storm adds the credential",
+                        c.name
+                    ),
+                    _ => cred::use_hint(c.kind, &c.name, has(c.kind)),
+                },
                 kind: c.kind.as_str(),
                 readable_by_agents: c.kind == Kind::Secret,
                 name: c.name,

@@ -8707,6 +8707,7 @@ pub use notifications::{
 };
 
 pub mod credentials;
+pub mod http_broker;
 pub mod notify;
 pub mod secret_host;
 pub mod secret_place;
