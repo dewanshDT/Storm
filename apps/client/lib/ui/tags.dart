@@ -125,8 +125,8 @@ class OutlineTag extends StatelessWidget {
 ///
 /// Amber on amber-soft, and deliberately about 26px tall rather than a 48px tap
 /// target: tags sit *inside* prose, and a control-sized chip there would break
-/// the line rhythm. Where one needs to be tappable the hit area is expanded
-/// around it rather than the chip being grown.
+/// the line rhythm. Where one needs to be tappable it is wrapped in a Tappable
+/// rather than the chip being grown.
 class TagChip extends StatelessWidget {
   const TagChip({super.key, required this.label, this.onTap});
 

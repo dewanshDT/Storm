@@ -1,18 +1,10 @@
-/// The one tappable wrapper: focus, hover, press, Enter/Space, Semantics and
-/// a minimum hit area that never changes the visual size.
+/// The one tappable wrapper: focus, hover, press, Enter/Space and Semantics.
 library;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import 'tokens.dart';
-
-/// Decision R8: 40 on desktop, 48 on touch.
-double minHitSize(BuildContext context) => switch (Theme.of(context).platform) {
-  TargetPlatform.android || TargetPlatform.iOS || TargetPlatform.fuchsia => 48,
-  _ => 40,
-};
 
 class Tappable extends StatefulWidget {
   const Tappable({
@@ -25,7 +17,6 @@ class Tappable extends StatefulWidget {
     this.tooltip,
     this.borderRadius,
     this.hoverColor,
-    this.minHitSize,
     this.focusRing = true,
     this.toggled,
     this.checked,
@@ -45,8 +36,6 @@ class Tappable extends StatefulWidget {
   /// The hover fill; the theme's by default.
   final Color? hoverColor;
 
-  /// Overrides the platform minimum; 0 turns the padding off.
-  final double? minHitSize;
   final bool focusRing;
 
   /// Switch semantics; the control is then not announced as a button.
@@ -135,50 +124,6 @@ class _TappableState extends State<Tappable> {
     if (widget.tooltip != null) {
       out = Tooltip(message: widget.tooltip, child: out);
     }
-    final min = widget.minHitSize ?? minHitSize(context);
-    return min > 0 ? _HitSlop(min: min, child: out) : out;
-  }
-}
-
-class _HitSlop extends SingleChildRenderObjectWidget {
-  const _HitSlop({required this.min, required super.child});
-
-  final double min;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) => _RenderHitSlop(min);
-
-  @override
-  void updateRenderObject(BuildContext context, _RenderHitSlop renderObject) =>
-      renderObject.min = min;
-}
-
-class _RenderHitSlop extends RenderProxyBox {
-  _RenderHitSlop(this._min);
-
-  double _min;
-  set min(double v) {
-    if (v == _min) return;
-    _min = v;
-    markNeedsLayout();
-  }
-
-  @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final c = child;
-    if (c == null) return false;
-    final dx = (_min - size.width).clamp(0, double.infinity) / 2;
-    final dy = (_min - size.height).clamp(0, double.infinity) / 2;
-    final slop = Rect.fromLTRB(-dx, -dy, size.width + dx, size.height + dy);
-    if (!slop.contains(position)) return false;
-    final inside = size.contains(position);
-    final at = inside ? position : size.center(Offset.zero);
-    return result.addWithRawTransform(
-      transform: inside
-          ? null
-          : MatrixUtils.forceToPoint(size.center(Offset.zero)),
-      position: at,
-      hitTest: (r, p) => c.hitTest(r, position: p),
-    );
+    return out;
   }
 }
