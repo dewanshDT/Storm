@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-import '../tool/ui_usage.dart' show sharedFiles;
+import '../tool/ui_usage.dart' show sharedFiles, widgetClassPattern;
 
 /// Shared widgets that cannot be rendered on their own, with why.
 const _allowed = <String, String>{
@@ -10,12 +10,6 @@ const _allowed = <String, String>{
       'a full page: mounts StormScaffold and the go_router back route, so it '
       'only renders inside the whole app shell',
 };
-
-final _widget = RegExp(
-  r'^class\s+([A-Z]\w*)(?:<[^{]*?>)?\s+extends\s+'
-  r'(?:StatelessWidget|StatefulWidget|ConsumerWidget|ConsumerStatefulWidget|HookWidget)\b',
-  multiLine: true,
-);
 
 final _useCase = RegExp(
   r'''UseCase\(\s*name:\s*(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s*,\s*type:\s*([A-Z]\w*)''',
@@ -27,7 +21,10 @@ Set<String> _names(String source, RegExp pattern) =>
 void main() {
   final shared = <String>{
     for (final file in sharedFiles)
-      ..._names(File('../client/lib/$file').readAsStringSync(), _widget),
+      ..._names(
+        File('../client/lib/$file').readAsStringSync(),
+        widgetClassPattern,
+      ),
   };
   final covered = <String>{
     for (final file in Directory('lib/use_cases').listSync().whereType<File>())

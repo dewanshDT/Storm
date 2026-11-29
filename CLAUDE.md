@@ -1167,3 +1167,6 @@ hard-coded colours) with every state — idle, hover, keyboard focus,
 pressed, selected, disabled — and a Widgetbook use case under
 `apps/widgetbook/lib/use_cases/` (its coverage test fails without one), then
 used. No one-off `Container`/`InkWell` controls.
+
+Client edits usually need `make widgetbook-usage`: `apps/widgetbook/lib/usage.g.dart`
+records call-site line numbers, and CI fails when it is stale.

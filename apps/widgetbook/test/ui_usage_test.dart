@@ -15,6 +15,7 @@ void main() {
       'Badge',
       'Button',
       'Chips',
+      'Sealed',
       'Unused',
     ]);
   });
@@ -70,6 +71,7 @@ const componentUsage = <String, List<UsageSite>>{
   'Chips': [
     UsageSite('agent/screen.dart', 7),
   ],
+  'Sealed': <UsageSite>[],
   'Unused': <UsageSite>[],
 };
 
