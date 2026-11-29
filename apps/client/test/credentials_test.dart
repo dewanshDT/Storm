@@ -29,6 +29,7 @@ void main() {
     Map<String, dynamic>? scope,
     List<String> sets = const [],
     String description = '',
+    Map<String, dynamic>? createdBy,
   }) => {
     'id': id,
     'name': name,
@@ -55,6 +56,7 @@ void main() {
       },
     'readable_by_agents': kind == 'secret',
     'sets': sets,
+    'created_by': createdBy,
     'created_at': '2026-11-29T10:00:00Z',
     'updated_at': '2026-11-29T10:00:00Z',
   };
@@ -480,6 +482,24 @@ void main() {
       expect(find.textContaining('In deploy'), findsOneWidget);
       expect(find.byKey(const Key('cred-copy-cred_2')), findsOneWidget);
       expect(find.byKey(const Key('cred-copy-cred_1')), findsNothing);
+    });
+
+    testWidgets('a credential an agent made is tagged', (tester) async {
+      final (client, _) = server(
+        credentials: [
+          view(
+            'cred_1',
+            'A',
+            'secret',
+            createdBy: {'session': 'ses_1', 'host': 'hst_1'},
+          ),
+          view('cred_2', 'B', 'secret'),
+        ],
+      );
+      await pumpPage(tester, client);
+      expect(find.byKey(const Key('cred-agent-cred_1')), findsOneWidget);
+      expect(find.byKey(const Key('cred-agent-cred_2')), findsNothing);
+      expect(find.text('Made by an agent'), findsOneWidget);
     });
 
     testWidgets('the empty state gives an example', (tester) async {

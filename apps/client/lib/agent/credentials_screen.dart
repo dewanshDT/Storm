@@ -359,6 +359,8 @@ class _CredentialTile extends StatelessWidget {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         if (c.env != null) MonoTag(c.env!),
+        if (c.createdByAgent)
+          MonoTag('Made by an agent', key: Key('cred-agent-${c.id}')),
         if (c.needsValue)
           StatusPill(
             key: Key('cred-status-${c.id}'),

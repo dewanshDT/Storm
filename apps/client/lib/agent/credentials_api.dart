@@ -152,6 +152,7 @@ class CredentialView {
     required this.http,
     required this.readableByAgents,
     required this.sets,
+    this.createdByAgent = false,
   });
 
   final String id;
@@ -169,6 +170,9 @@ class CredentialView {
   final HttpBinding? http;
   final bool readableByAgents;
   final List<String> sets;
+
+  /// Made by an agent session rather than by the owner here.
+  final bool createdByAgent;
 
   bool get needsValue => status == 'needs_value';
 
@@ -196,6 +200,7 @@ class CredentialView {
           : null,
       readableByAgents: j['readable_by_agents'] as bool? ?? kind == 'secret',
       sets: [for (final s in j['sets'] as List? ?? const []) '$s'],
+      createdByAgent: j['created_by'] is Map,
     );
   }
 }
