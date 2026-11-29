@@ -185,7 +185,7 @@ fn is_lan_host(host: &str) -> bool {
 
 /// Headers the HTTP client or the MCP transport owns. A static credential
 /// naming one would either be overwritten or break the session.
-const RESERVED_HEADERS: &[&str] = &[
+pub(crate) const RESERVED_HEADERS: &[&str] = &[
     "accept",
     "connection",
     "content-length",

@@ -361,6 +361,10 @@ pub struct Capabilities {
     /// host says nothing and is never told to pull.
     #[serde(default)]
     pub provider_credentials: Vec<String>,
+    /// The credential kinds (`ssh`, `secret`, `http`) the host can use for a
+    /// session (decision 165). An old host says nothing: none is available.
+    #[serde(default)]
+    pub credentials: Vec<String>,
     /// The remote servers the host's agents' plugins declare (decision
     /// 131g), for the owner's suggestions. An old host says nothing.
     #[serde(default)]
@@ -4057,6 +4061,7 @@ mod tests {
             images: true,
             resume: vec!["claude-code".into(), "opencode".into()],
             provider_credentials: Vec::new(),
+            credentials: Vec::new(),
             plugin_mcp_remote: Vec::new(),
             agent_install: false,
             child_workspaces: false,

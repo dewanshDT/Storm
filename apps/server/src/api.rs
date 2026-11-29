@@ -761,6 +761,32 @@ pub fn router(state: Shared, mcp: crate::mcp::McpOptions) -> Router {
             "/v1/provider-credentials/claude-subscription/hosts",
             patch(provider_credential_hosts).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
+        // Decision 165: the owner's credentials. Session tier only, so an
+        // `stk_` key or a host token never reaches them; no route returns a value.
+        .route(
+            "/v1/credentials",
+            get(credentials_list).post(credentials_create).layer(
+                axum::extract::DefaultBodyLimit::max(crate::gateway::credentials::MAX_BODY_BYTES),
+            ),
+        )
+        .route(
+            "/v1/credentials/{id}/value",
+            put(credentials_value).layer(axum::extract::DefaultBodyLimit::max(
+                crate::gateway::credentials::MAX_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/v1/credentials/{id}",
+            patch(credentials_patch).delete(credentials_delete).layer(
+                axum::extract::DefaultBodyLimit::max(crate::gateway::credentials::MAX_BODY_BYTES),
+            ),
+        )
+        .route(
+            "/v1/credential-sets/{name}",
+            put(credential_set_put).delete(credential_set_delete).layer(
+                axum::extract::DefaultBodyLimit::max(crate::gateway::credentials::MAX_BODY_BYTES),
+            ),
+        )
         .route("/v1/pairings", post(issue_pairing_handler))
         .route("/v1/stream", get(stream))
         .layer(axum::middleware::from_fn_with_state(
@@ -1950,6 +1976,85 @@ async fn provider_credential_hosts(
     Ok(Json(
         crate::ops::set_provider_credential_hosts(&state, &actor, body.hosts).await?,
     ))
+}
+
+// ---- Decision 165: credentials — owner only, in ops::credentials ------------
+
+type CredResult<T> = Result<T, crate::gateway::provider::Code>;
+
+async fn credentials_list(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+) -> CredResult<Json<crate::ops::credentials::Listing>> {
+    Ok(Json(crate::ops::credentials::list(&state, &actor).await?))
+}
+
+async fn credentials_create(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    body: axum::body::Bytes,
+) -> CredResult<(StatusCode, Json<crate::gateway::credentials::View>)> {
+    let body = crate::gateway::credentials::CreateBody::parse(
+        &body,
+        state.gateway.allow_http_upstreams(),
+    )?;
+    let view = crate::ops::credentials::create(&state, &actor, body).await?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn credentials_value(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> CredResult<Json<crate::gateway::credentials::View>> {
+    let body = crate::gateway::credentials::ValueBody::parse(&body)?;
+    Ok(Json(
+        crate::ops::credentials::replace_value(&state, &actor, &id, body).await?,
+    ))
+}
+
+async fn credentials_patch(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> CredResult<Json<crate::gateway::credentials::View>> {
+    let body =
+        crate::gateway::credentials::PatchBody::parse(&body, state.gateway.allow_http_upstreams())?;
+    Ok(Json(
+        crate::ops::credentials::patch(&state, &actor, &id, body).await?,
+    ))
+}
+
+async fn credentials_delete(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> CredResult<StatusCode> {
+    crate::ops::credentials::delete(&state, &actor, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn credential_set_put(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> CredResult<Json<crate::gateway::credentials::SetView>> {
+    let body = crate::gateway::credentials::SetBody::parse(&body)?;
+    Ok(Json(
+        crate::ops::credentials::put_set(&state, &actor, &name, body).await?,
+    ))
+}
+
+async fn credential_set_delete(
+    State(state): State<Shared>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+) -> CredResult<StatusCode> {
+    crate::ops::credentials::delete_set(&state, &actor, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- Agent Runtime: the host link and the agent routes (decision 77c) ------
@@ -23531,5 +23636,775 @@ pub(crate) mod tests {
         assert_eq!(snapshot.id, Some(output.len().to_string()));
         let end = stream.next().await;
         assert!(end.is_none(), "no live once ended: {end:?}");
+    }
+
+    // ---- Decision 165: the credential manager's routes --------------------
+
+    const CREDS: &str = "/v1/credentials";
+    const CRED_CANARY: &str = "CANARY-165-secret-value-0123456789";
+    const SSH_KEY: &str = include_str!("../testdata/ssh/ed.key");
+    const SSH_KEY_ENC: &str = include_str!("../testdata/ssh/ed_enc.key");
+    const SSH_PUB: &str = include_str!("../testdata/ssh/ed.pub");
+
+    fn cred_secret(name: &str, scope: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"name": name, "kind": "secret", "scope": scope,
+            "value": CRED_CANARY, "description": "for tests"})
+    }
+
+    async fn cred_create(
+        app: &Router,
+        owner: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        send(app, post_json_with_auth(CREDS, body, owner)).await
+    }
+
+    fn assert_no_canary(what: &str, text: &str) {
+        for canary in [
+            CRED_CANARY,
+            "pw-canary-1",
+            "BEGIN OPENSSH PRIVATE KEY",
+            "tok-canary-165",
+        ] {
+            assert!(!text.contains(canary), "{what} holds {canary}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_owner_manages_credentials_and_no_value_is_ever_returned() {
+        let dir = tempdir::TempDir::new("storm-cred-flow").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let (host, _) = enroll_a_host(&app, &owner).await;
+        let mut seen = Vec::new();
+
+        let (status, created) = cred_create(
+            &app,
+            &owner,
+            cred_secret(
+                "GH_TOKEN",
+                serde_json::json!({"kind": "hosts", "hosts": [host]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["status"], "active");
+        assert_eq!(created["readable_by_agents"], true);
+        assert_eq!(
+            created["scope"],
+            serde_json::json!({"kind": "hosts", "hosts": [host]})
+        );
+        assert_eq!(created["fingerprint"].as_str().unwrap().len(), 8);
+        let id = created["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("cred_"));
+        seen.push(created.clone());
+
+        let (status, ssh) = cred_create(
+            &app,
+            &owner,
+            serde_json::json!({"name": "DEPLOY_KEY", "kind": "ssh",
+                "scope": {"kind": "global"}, "value": SSH_KEY_ENC, "passphrase": "pw-canary-1",
+                "ssh": {"allowed_hosts": [format!("github.com {}", SSH_PUB.trim())]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{ssh}");
+        assert_eq!(ssh["readable_by_agents"], false);
+        assert!(
+            ssh["public_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("ssh-ed25519 ")
+        );
+        assert_eq!(ssh["ssh"]["allowed_hosts"].as_array().unwrap().len(), 1);
+        seen.push(ssh);
+
+        let (status, http) = cred_create(
+            &app,
+            &owner,
+            serde_json::json!({"name": "API_TOKEN", "kind": "http", "scope": {"kind": "global"},
+                "value": "tok-canary-165",
+                "http": {"base_urls": ["https://api.example.com"], "attach": {"type": "bearer"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{http}");
+        assert_eq!(http["http"]["attach"]["type"], "bearer");
+        seen.push(http);
+
+        let (status, generated) = cred_create(
+            &app,
+            &owner,
+            serde_json::json!({"name": "GENERATED", "kind": "secret", "scope": {"kind": "global"},
+                "generate": {"length": 24, "charset": "hex"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{generated}");
+        let gen_id = generated["id"].as_str().unwrap().to_string();
+        seen.push(generated);
+
+        let (status, value) = send(
+            &app,
+            put_json_with_auth(
+                &format!("{CREDS}/{id}/value"),
+                serde_json::json!({"value": format!("{CRED_CANARY}-two")}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_ne!(value["fingerprint"], created["fingerprint"]);
+        seen.push(value);
+
+        let (status, patched) = send(
+            &app,
+            patch_json_with_auth(
+                &format!("{CREDS}/{id}"),
+                serde_json::json!({"name": "GH_TOKEN_2", "env": "dev", "description": "d",
+                    "scope": {"kind": "workspaces", "workspaces": ["/work/app/"]}}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["name"], "GH_TOKEN_2");
+        assert_eq!(patched["env"], "dev");
+        assert_eq!(
+            patched["scope"],
+            serde_json::json!({"kind": "workspaces", "workspaces": ["/work/app"]})
+        );
+        seen.push(patched);
+
+        let (status, set) = send(
+            &app,
+            put_json_with_auth(
+                "/v1/credential-sets/deploy",
+                serde_json::json!({"members": [id, gen_id]}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{set}");
+        assert_eq!(set["members"].as_array().unwrap().len(), 2);
+        seen.push(set);
+
+        let (status, list) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["credentials"].as_array().unwrap().len(), 4);
+        assert_eq!(list["sets"][0]["name"], "deploy");
+        let listed = list["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(listed["sets"], serde_json::json!(["deploy"]));
+        seen.push(list);
+
+        let (status, _) = send(&app, delete_with_auth(&format!("{CREDS}/{id}"), &owner)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, after) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(
+            after["sets"][0]["members"].as_array().unwrap().len(),
+            1,
+            "removed from its set"
+        );
+        let (status, _) = send(&app, delete_with_auth(&format!("{CREDS}/{gen_id}"), &owner)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, after) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(
+            after["sets"],
+            serde_json::json!([]),
+            "an emptied set is deleted"
+        );
+        let (status, _) = send(&app, delete_with_auth(&format!("{CREDS}/{id}"), &owner)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        for body in &seen {
+            assert_no_canary("a response", &body.to_string());
+        }
+        let events = security_events(&state).await;
+        for kind in [
+            "credential_set",
+            "credential_replaced",
+            "credential_removed",
+            "credential_changed",
+            "credential_set_changed",
+            "credential_generated",
+        ] {
+            let detail = &events
+                .iter()
+                .find(|(k, _)| k == kind)
+                .unwrap_or_else(|| panic!("{kind} missing"))
+                .1;
+            let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+            assert!(
+                detail.get("fingerprint").is_some() || kind == "credential_set_changed",
+                "{kind}"
+            );
+        }
+        for (kind, detail) in &events {
+            assert_no_canary(kind, detail);
+        }
+        for entry in walk(&state.state_dir) {
+            let bytes = std::fs::read(&entry).unwrap_or_default();
+            for needle in [CRED_CANARY, "tok-canary-165", "BEGIN OPENSSH PRIVATE KEY"] {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                    "{} holds {needle} in the clear",
+                    entry.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_errors_have_stable_codes() {
+        let dir = tempdir::TempDir::new("storm-cred-errors").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let global = serde_json::json!({"kind": "global"});
+        let (status, first) = cred_create(&app, &owner, cred_secret("ONE", global.clone())).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = first["id"].as_str().unwrap().to_string();
+
+        let expect = |status: StatusCode, code: &str, got: (StatusCode, serde_json::Value)| {
+            assert_eq!(
+                (got.0, got.1["error"].as_str().unwrap_or("")),
+                (status, code),
+                "{}",
+                got.1
+            );
+            assert_no_canary("an error", &got.1.to_string());
+        };
+        expect(
+            StatusCode::CONFLICT,
+            "name_taken",
+            cred_create(&app, &owner, cred_secret("ONE", global.clone())).await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_name",
+            cred_create(&app, &owner, cred_secret("one", global.clone())).await,
+        );
+        let mut b = cred_secret("TWO", global.clone());
+        b["kind"] = "pgp".into();
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_kind",
+            cred_create(&app, &owner, b).await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_scope",
+            cred_create(
+                &app,
+                &owner,
+                cred_secret(
+                    "TWO",
+                    serde_json::json!({"kind": "workspaces", "workspaces": ["../x"]}),
+                ),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown_host",
+            cred_create(
+                &app,
+                &owner,
+                cred_secret(
+                    "TWO",
+                    serde_json::json!({"kind": "hosts", "hosts": ["hst_nope"]}),
+                ),
+            )
+            .await,
+        );
+        let mut b = cred_secret("TWO", global.clone());
+        b["env"] = "prod".into();
+        expect(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "prod_not_available",
+            cred_create(&app, &owner, b).await,
+        );
+        let mut b = cred_secret("TWO", global.clone());
+        b["value"] = "".into();
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_value",
+            cred_create(&app, &owner, b).await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_key",
+            cred_create(
+                &app,
+                &owner,
+                serde_json::json!({"name": "K", "kind": "ssh", "scope": global,
+                "value": "nonsense", "ssh": {"allowed_hosts": [format!("h {}", SSH_PUB.trim())]}}),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_key",
+            cred_create(
+                &app,
+                &owner,
+                serde_json::json!({"name": "K", "kind": "ssh", "scope": global,
+                "value": SSH_KEY_ENC, "ssh": {"allowed_hosts": [format!("h {}", SSH_PUB.trim())]}}),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_binding",
+            cred_create(
+                &app,
+                &owner,
+                serde_json::json!({"name": "K", "kind": "ssh", "scope": global,
+                "value": SSH_KEY, "ssh": {"allowed_hosts": ["h ssh-ed25519 AAAA"]}}),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_url",
+            cred_create(&app, &owner, serde_json::json!({"name": "H", "kind": "http", "scope": global,
+                "value": "t", "http": {"base_urls": ["http://example.com"], "attach": {"type": "bearer"}}})).await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_request_body",
+            send(
+                &app,
+                post_json_with_auth(CREDS, serde_json::json!([1]), &owner),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            send(
+                &app,
+                put_json_with_auth(
+                    &format!("{CREDS}/cred_x/value"),
+                    serde_json::json!({"value": "v"}),
+                    &owner,
+                ),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            send(
+                &app,
+                patch_json_with_auth(
+                    &format!("{CREDS}/cred_x"),
+                    serde_json::json!({"env": "dev"}),
+                    &owner,
+                ),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            send(
+                &app,
+                delete_with_auth("/v1/credential-sets/nothing", &owner),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_name",
+            send(
+                &app,
+                put_json_with_auth(
+                    "/v1/credential-sets/Bad",
+                    serde_json::json!({"members": [id]}),
+                    &owner,
+                ),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            send(
+                &app,
+                put_json_with_auth(
+                    "/v1/credential-sets/ok",
+                    serde_json::json!({"members": ["cred_x"]}),
+                    &owner,
+                ),
+            )
+            .await,
+        );
+        let (_, http) = cred_create(
+            &app,
+            &owner,
+            serde_json::json!({"name": "HTTP_ONE", "kind": "http", "scope": global, "value": "t",
+                "http": {"base_urls": ["https://a.example"], "attach": {"type": "bearer"}}}),
+        )
+        .await;
+        expect(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_secret_kind",
+            send(
+                &app,
+                put_json_with_auth(
+                    "/v1/credential-sets/ok",
+                    serde_json::json!({"members": [http["id"]]}),
+                    &owner,
+                ),
+            )
+            .await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_binding",
+            send(&app, patch_json_with_auth(&format!("{CREDS}/{}", http["id"].as_str().unwrap()),
+                serde_json::json!({"http": {"base_urls": ["https://a.example"], "attach": {"type": "basic"}}}), &owner)).await,
+        );
+        expect(
+            StatusCode::BAD_REQUEST,
+            "bad_binding",
+            send(
+                &app,
+                patch_json_with_auth(
+                    &format!("{CREDS}/{id}"),
+                    serde_json::json!({"ssh": {"allowed_hosts": ["x"]}}),
+                    &owner,
+                ),
+            )
+            .await,
+        );
+        let (status, _) = send(
+            &app,
+            patch_json_with_auth(
+                &format!("{CREDS}/{id}"),
+                serde_json::json!({"name": "HTTP_ONE"}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let big = "x".repeat(70 * 1024);
+        let (status, _) = send(
+            &app,
+            post_json_with_auth(CREDS, serde_json::json!({"value": big}), &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, replaced) = send(
+            &app,
+            put_json_with_auth(
+                &format!("{CREDS}/{id}/value"),
+                serde_json::json!({"generate": {}}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replaced}");
+    }
+
+    #[tokio::test]
+    async fn only_the_owners_session_reaches_the_credential_routes() {
+        let dir = tempdir::TempDir::new("storm-cred-tiers").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let (_, host_token) = enroll_a_host(&app, &owner).await;
+        let (_, key) = send(
+            &app,
+            post_json_with_auth("/v1/keys", serde_json::json!({"name": "agent"}), &owner),
+        )
+        .await;
+        let key = format!("Bearer {}", key["secret"].as_str().unwrap());
+        let host = format!("Bearer {host_token}");
+        for auth in [key.as_str(), host.as_str(), "Bearer sta_forged"] {
+            for request in [
+                get_with_auth(CREDS, auth),
+                post_json_with_auth(
+                    CREDS,
+                    cred_secret("NOPE", serde_json::json!({"kind": "global"})),
+                    auth,
+                ),
+                put_json_with_auth(
+                    &format!("{CREDS}/cred_x/value"),
+                    serde_json::json!({"value": "v"}),
+                    auth,
+                ),
+                patch_json_with_auth(
+                    &format!("{CREDS}/cred_x"),
+                    serde_json::json!({"env": "dev"}),
+                    auth,
+                ),
+                delete_with_auth(&format!("{CREDS}/cred_x"), auth),
+                put_json_with_auth(
+                    "/v1/credential-sets/s",
+                    serde_json::json!({"members": []}),
+                    auth,
+                ),
+                delete_with_auth("/v1/credential-sets/s", auth),
+            ] {
+                let (status, _) = send(&app, request).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{auth}");
+            }
+        }
+        let (status, _) = send(&app, get(CREDS)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (_, list) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(list["credentials"], serde_json::json!([]));
+
+        let agent = Actor::Agent {
+            session_id: "ses_x".into(),
+            host_id: "hst_x".into(),
+            user_id: "usr_x".into(),
+            write_vault: None,
+        };
+        let key_actor = Actor::Key {
+            key_id: "key_x".into(),
+            user_id: "usr_x".into(),
+        };
+        for actor in [&agent, &key_actor] {
+            assert_eq!(
+                crate::ops::credentials::list(&state, actor)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::FORBIDDEN
+            );
+            let body = crate::gateway::credentials::CreateBody::parse(
+                cred_secret("NOPE", serde_json::json!({"kind": "global"}))
+                    .to_string()
+                    .as_bytes(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::ops::credentials::create(&state, actor, body)
+                    .await
+                    .unwrap_err()
+                    .code,
+                "owner_only"
+            );
+            assert!(
+                crate::ops::credentials::delete(&state, actor, "cred_x")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                crate::ops::credentials::delete_set(&state, actor, "s")
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revoked_host_leaves_the_credentials_scopes() {
+        let dir = tempdir::TempDir::new("storm-cred-revoke").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let (a, _) = enroll_a_host(&app, &owner).await;
+        let (status, created) = cred_create(
+            &app,
+            &owner,
+            cred_secret("ON_A", serde_json::json!({"kind": "hosts", "hosts": [a]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let (status, _) = send(
+            &app,
+            delete_with_auth(&format!("/v1/agent/hosts/{a}"), &owner),
+        )
+        .await;
+        assert!(status.is_success(), "{status}");
+        let (_, list) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(
+            list["credentials"][0]["scope"],
+            serde_json::json!({"kind": "hosts", "hosts": []})
+        );
+        let events = security_events(&state).await;
+        assert!(
+            events
+                .iter()
+                .any(|(k, d)| k == "credential_changed" && d.contains("host_revoked"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_key_shows_needs_value_and_a_new_value_restores_it() {
+        let dir = tempdir::TempDir::new("storm-cred-needs").unwrap();
+        let (app, _, state) = test_router_with_state(dir.path());
+        let (_, owner) = owner_bearer(&state).await;
+        let (_, created) = cred_create(
+            &app,
+            &owner,
+            cred_secret("LOST", serde_json::json!({"kind": "global"})),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap().to_string();
+        crate::ops::credentials::reconcile(&state).await.unwrap();
+        state
+            .gateway
+            .store
+            .lock()
+            .unwrap()
+            .mark_user_credential_needs_value(&id, "t")
+            .unwrap();
+        let (_, list) = send(&app, get_with_auth(CREDS, &owner)).await;
+        assert_eq!(list["credentials"][0]["status"], "needs_value");
+        state.gateway.credentials_unreadable.lock().unwrap().push(
+            crate::gateway::credentials::Unreadable {
+                id: id.clone(),
+                name: "LOST".into(),
+                kind: "secret".into(),
+                fingerprint: "abcd1234".into(),
+            },
+        );
+        crate::ops::credentials::reconcile(&state).await.unwrap();
+        assert!(
+            security_events(&state)
+                .await
+                .iter()
+                .any(|(k, _)| k == "credential_unreadable")
+        );
+        let (status, fixed) = send(
+            &app,
+            put_json_with_auth(
+                &format!("{CREDS}/{id}/value"),
+                serde_json::json!({"value": "again"}),
+                &owner,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fixed["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn list_credentials_returns_only_what_is_in_scope_and_never_a_value() {
+        let dir = tempdir::TempDir::new("storm-cred-agent").unwrap();
+        let mut f = sync_fixture(dir.path(), false).await;
+        let mut caps = sync_caps(false);
+        caps["workspace_paths"] = serde_json::json!({"storm": "/work/storm"});
+        caps["credentials"] = serde_json::json!(["secret"]);
+        f.state
+            .agent
+            .hello(&f.host, serde_json::from_value(caps).unwrap())
+            .unwrap();
+        let _ = &mut f.link;
+        let create = |body: serde_json::Value| cred_create(&f.app, &f.owner_bearer, body);
+        let global = serde_json::json!({"kind": "global"});
+        create(cred_secret("GLOBAL_ONE", global.clone())).await;
+        create(cred_secret(
+            "THIS_HOST",
+            serde_json::json!({"kind": "hosts", "hosts": [f.host]}),
+        ))
+        .await;
+        create(cred_secret(
+            "OTHER_WS",
+            serde_json::json!({"kind": "workspaces", "workspaces": ["/work/other"]}),
+        ))
+        .await;
+        create(cred_secret(
+            "INSIDE_WS",
+            serde_json::json!({"kind": "workspaces", "workspaces": ["/work/storm"]}),
+        ))
+        .await;
+        create(
+            serde_json::json!({"name": "GH_KEY", "kind": "ssh", "scope": global, "value": SSH_KEY,
+            "ssh": {"allowed_hosts": [format!("github.com {}", SSH_PUB.trim())]}}),
+        )
+        .await;
+        create(serde_json::json!({"name": "API_HTTP", "kind": "http", "scope": global, "value": "tok-canary-165",
+            "http": {"base_urls": ["https://api.example.com"], "attach": {"type": "bearer"}}})).await;
+        let (_, one) = cred_create(
+            &f.app,
+            &f.owner_bearer,
+            cred_secret("PAIRED", global.clone()),
+        )
+        .await;
+        let (_, other) = send(&f.app, get_with_auth(CREDS, &f.owner_bearer)).await;
+        let inside = other["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "INSIDE_WS")
+            .unwrap();
+        send(
+            &f.app,
+            put_json_with_auth(
+                "/v1/credential-sets/pair",
+                serde_json::json!({"members": [one["id"], inside["id"]]}),
+                &f.owner_bearer,
+            ),
+        )
+        .await;
+
+        let launched = f.launch("claude-code").await;
+        let agent = Actor::Agent {
+            session_id: launched["id"].as_str().unwrap().to_string(),
+            host_id: f.host.clone(),
+            user_id: f.owner.clone(),
+            write_vault: None,
+        };
+        let Ok(out) = crate::ops::credentials::list_for_agent(&f.state, &agent).await else {
+            panic!("list_for_agent failed")
+        };
+        let wire = serde_json::to_value(&out).unwrap();
+        let names: Vec<&str> = out.credentials.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "API_HTTP",
+                "GH_KEY",
+                "GLOBAL_ONE",
+                "INSIDE_WS",
+                "PAIRED",
+                "THIS_HOST"
+            ]
+        );
+        let by = |n: &str| {
+            wire["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            by("GLOBAL_ONE")["use"],
+            "storm-runtime secret run GLOBAL_ONE -- <cmd>"
+        );
+        assert_eq!(by("GLOBAL_ONE")["readable_by_agents"], true);
+        assert_eq!(by("GH_KEY")["use"], "not available on this host yet");
+        assert_eq!(by("API_HTTP")["use"], "not available on this host yet");
+        assert_eq!(by("GH_KEY")["readable_by_agents"], false);
+        assert_eq!(out.sets.len(), 1);
+        assert_eq!(
+            wire["sets"][0]["members"],
+            serde_json::json!(["INSIDE_WS", "PAIRED"])
+        );
+        assert_eq!(
+            wire["sets"][0]["use"],
+            "storm-runtime secret run --set pair -- <cmd>"
+        );
+        let text = wire.to_string();
+        assert_no_canary("list_credentials", &text);
+        assert!(!text.contains("fingerprint"));
+
+        let person = Actor::Session {
+            user_id: f.owner.clone(),
+        };
+        assert!(
+            crate::ops::credentials::list_for_agent(&f.state, &person)
+                .await
+                .is_err()
+        );
+        assert!(crate::mcp::ONLY_FOR_AGENTS.contains(&"list_credentials"));
     }
 }

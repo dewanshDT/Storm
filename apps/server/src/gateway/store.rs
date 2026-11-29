@@ -198,6 +198,47 @@ const SCHEMA: &str = "
         PRIMARY KEY (credential_id, host_id)
     );
 
+    -- Decision 165, the credential manager (`gateway::credentials`): the single
+    -- user's own secrets, ssh keys and http tokens, sealed with AAD =
+    -- (id, user_credential). `scope_kind` is `global`, `hosts` or
+    -- `workspaces`; its entries are in `user_credential_scope`.
+    CREATE TABLE IF NOT EXISTS user_credentials (
+        id            TEXT PRIMARY KEY,
+        name          TEXT NOT NULL UNIQUE,
+        kind          TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        description   TEXT NOT NULL,
+        env           TEXT,
+        scope_kind    TEXT NOT NULL,
+        key_id        TEXT NOT NULL,
+        nonce         BLOB NOT NULL,
+        ciphertext    BLOB NOT NULL,
+        fingerprint   TEXT NOT NULL,
+        public_key    TEXT,
+        binding       TEXT,
+        status        TEXT NOT NULL,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_credential_scope (
+        credential_id TEXT NOT NULL,
+        entry         TEXT NOT NULL,
+        PRIMARY KEY (credential_id, entry)
+    );
+
+    -- Named groups of `secret` credentials; an empty set has no row.
+    CREATE TABLE IF NOT EXISTS credential_sets (
+        name       TEXT PRIMARY KEY,
+        updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS credential_set_members (
+        set_name      TEXT NOT NULL,
+        credential_id TEXT NOT NULL,
+        PRIMARY KEY (set_name, credential_id)
+    );
+
     -- The plugin server a connection was added from (decision 131h), so
     -- Claude Code names its bridge as the plugin does. Written at creation
     -- only, like the connection's URL and slug.
@@ -1206,6 +1247,8 @@ mod tests {
             "connection_hosts",
             "connection_plugin_origin",
             "connections",
+            "credential_set_members",
+            "credential_sets",
             "credentials",
             "meta",
             "new_tools",
@@ -1214,6 +1257,8 @@ mod tests {
             "plugin_suggestion_dismissals",
             "provider_credential_hosts",
             "provider_credentials",
+            "user_credential_scope",
+            "user_credentials",
         ] {
             assert!(tables.contains(&t.to_string()), "missing table {t}");
         }

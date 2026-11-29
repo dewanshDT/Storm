@@ -16,6 +16,7 @@
 //! and tool listing, and the call audit.
 
 pub mod connections;
+pub mod credentials;
 pub mod crypto;
 pub mod oauth;
 pub mod provider;
@@ -54,6 +55,8 @@ pub struct Gateway {
     /// Fingerprints of synced provider credentials this boot found unopenable
     /// (decision 124), for `ops` to audit once `auth.db` is at hand.
     pub provider_unreadable: Mutex<Vec<String>>,
+    /// The same for the user's own credentials (decision 165).
+    pub credentials_unreadable: Mutex<Vec<credentials::Unreadable>>,
 }
 
 /// An RFC 3339 instant `secs` from now, in the same format as
@@ -117,6 +120,13 @@ impl Gateway {
                  not delivered until it is synced again (restore state/gateway/keys/ to avoid this)"
             );
         }
+        let credentials_unreadable = credentials::mark_unopenable(&db, &loaded.keyring, now)?;
+        if !credentials_unreadable.is_empty() {
+            tracing::warn!(
+                "stored credentials were sealed under a data key that is missing; they need a \
+                 new value (restore state/gateway/keys/ to avoid this)"
+            );
+        }
         let _ = db.prune_calls(now_ms(), store::CALLS_KEEP_ROWS);
         Ok(Self {
             store: Mutex::new(db),
@@ -126,6 +136,7 @@ impl Gateway {
             sessions: session::Sessions::default(),
             refresh_locks: Mutex::new(std::collections::HashMap::new()),
             provider_unreadable: Mutex::new(provider_unreadable),
+            credentials_unreadable: Mutex::new(credentials_unreadable),
         })
     }
 

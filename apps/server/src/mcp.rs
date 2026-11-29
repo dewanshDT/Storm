@@ -460,6 +460,7 @@ pub const DELETE_TOOLS: &[&str] = &["delete_note", "delete_folder"];
 /// notifications, never through a tool.
 pub const ONLY_FOR_AGENTS: &[&str] = &[
     "session_context",
+    "list_credentials",
     "delete_folder",
     "notify",
     "cancel_notify",
@@ -791,6 +792,13 @@ impl Storm {
     )]
     async fn session_context(&self) -> Result<CallToolResult, ErrorData> {
         respond_object(crate::ops::session_context(&self.state, self.actor()?).await)
+    }
+
+    #[tool(
+        description = "List the credentials Storm can use for this session, never their values. Each entry has its name, kind (ssh, http or secret), description, env and `use`: the exact way to use it. Takes no arguments."
+    )]
+    async fn list_credentials(&self) -> Result<CallToolResult, ErrorData> {
+        respond_object(crate::ops::credentials::list_for_agent(&self.state, self.actor()?).await)
     }
 
     // ---- agent spawning (decision 134) --------------------------------
