@@ -25295,6 +25295,10 @@ pub(crate) mod tests {
                         .header("x-echo-auth", auth)
                         .body(axum::body::Body::from("ok"))
                         .unwrap(),
+                    "/gz" => axum::http::Response::builder()
+                        .header("content-encoding", "gzip")
+                        .body(axum::body::Body::from(auth))
+                        .unwrap(),
                     "/bin" => axum::http::Response::builder()
                         .header("content-type", "application/octet-stream")
                         .body(axum::body::Body::from(auth))
@@ -25502,17 +25506,16 @@ pub(crate) mod tests {
         assert!(f.start().get("credentials").is_none());
     }
 
-    #[tokio::test]
-    async fn a_workspace_credential_needs_a_host_that_knows_who_connects() {
-        let paths = serde_json::json!({"workspace_paths": {"storm": "/work/storm"}});
-        let dir = tempdir::TempDir::new("storm-http-identity").unwrap();
-        let mut f = sync_fixture(dir.path(), false).await;
+    async fn http_ws_fixture(dir: &FsPath, record_verified: bool) -> HttpFixture {
+        let mut extra = serde_json::json!({"workspace_paths": {"storm": "/work/storm"}});
+        if record_verified {
+            extra["identity"] =
+                serde_json::json!({"state": "verified", "mechanism": "x", "reason": null});
+        }
+        let mut f = sync_fixture(dir, false).await;
         f.state
             .agent
-            .hello(
-                &f.host,
-                serde_json::from_value(http_caps(paths.clone())).unwrap(),
-            )
+            .hello(&f.host, serde_json::from_value(http_caps(extra)).unwrap())
             .unwrap();
         let echo = echo_upstream().await;
         let mut body = http_cred("WS", &echo.base, serde_json::json!({"type": "bearer"}));
@@ -25521,38 +25524,77 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let launched = f.launch("claude-code").await;
         let start = f.start();
-        assert!(start.get("credentials").is_none(), "{start}");
         let session = launched["id"].as_str().unwrap().to_string();
         f.report(&session, "running").await;
-        let x = HttpFixture {
+        HttpFixture {
             f,
             session,
             echo,
             start,
+        }
+    }
+
+    async fn ws_forward(x: &HttpFixture, header: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let mut r = axum::http::Request::post(format!(
+            "/v1/runtime/sessions/{}/credentials/http/WS",
+            x.session
+        ))
+        .header("authorization", &x.f.host_bearer)
+        .header("x-storm-method", "GET")
+        .header("x-storm-target", "/echo");
+        if let Some(h) = header {
+            r = r.header("x-storm-identity", h);
+        }
+        let response =
+            x.f.app
+                .clone()
+                .oneshot(r.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+        let forwarded = response.headers().get("x-storm-status").is_some();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = if forwarded {
+            serde_json::json!({"forwarded": true})
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_default()
         };
-        let unverified = |header: Option<&str>| {
-            let mut r = axum::http::Request::post(format!(
-                "/v1/runtime/sessions/{}/credentials/http/WS",
-                x.session
-            ))
-            .header("authorization", &x.f.host_bearer)
-            .header("x-storm-method", "GET")
-            .header("x-storm-target", "/echo");
-            if let Some(h) = header {
-                r = r.header("x-storm-identity", h);
-            }
-            r.body(axum::body::Body::empty()).unwrap()
-        };
-        for header in [None, Some("unverified"), Some("VERIFIED")] {
-            let (status, body) = send(&x.f.app, unverified(header)).await;
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn a_workspace_credential_needs_both_the_host_and_the_server_to_know_who_connects() {
+        let dir = tempdir::TempDir::new("storm-http-identity").unwrap();
+        let unverified = http_ws_fixture(dir.path(), false).await;
+        assert!(
+            unverified.start.get("credentials").is_none(),
+            "{}",
+            unverified.start
+        );
+        for header in [None, Some("unverified"), Some("VERIFIED"), Some("verified")] {
+            let (status, body) = ws_forward(&unverified, header).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{header:?} {body}");
+            assert_eq!(body["error"], "identity_unverified", "{header:?}");
+        }
+        assert_eq!(unverified.echo.hits(), 0);
+
+        let dir = tempdir::TempDir::new("storm-http-identity-ok").unwrap();
+        let verified = http_ws_fixture(dir.path(), true).await;
+        assert_eq!(
+            verified.start["credentials"],
+            serde_json::json!({"ssh": false, "http": ["WS"]})
+        );
+        for header in [None, Some("unverified")] {
+            let (status, body) = ws_forward(&verified, header).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{header:?} {body}");
             assert_eq!(body["error"], "identity_unverified");
         }
-        assert_eq!(x.echo.hits(), 0);
-
-        let ok = x.fwd("WS", "/echo", &[]).await;
-        assert_eq!(ok.upstream_status, Some(200), "{}", ok.text());
-        assert_eq!(x.echo.hits(), 1);
+        assert_eq!(verified.echo.hits(), 0);
+        let (status, body) = ws_forward(&verified, Some("verified")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(verified.echo.hits(), 1);
     }
 
     #[tokio::test]
@@ -25620,7 +25662,11 @@ pub(crate) mod tests {
         assert_eq!(x.echo.last()["body"], format!("hello {HTTP_TOKEN} there"));
 
         let bin = x.fwd("GH", "/bin", &[]).await;
-        assert!(bin.text().contains("Bearer"));
+        assert!(bin.text().contains("redacted:GH"), "{}", bin.text());
+        assert!(!bin.text().contains(HTTP_TOKEN));
+        let gz = x.fwd("GH", "/gz", &[]).await;
+        assert_eq!(gz.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(gz.error(), "encoded_response");
     }
 
     #[tokio::test]
@@ -25807,6 +25853,7 @@ pub(crate) mod tests {
         let other_server = echo_upstream().await;
         let mut other = http_cred("OTHER", &x.echo.base, serde_json::json!({"type": "bearer"}));
         other["value"] = "other-canary-tok-998877".into();
+        other["http"]["substitution"] = true.into();
         assert_eq!(x.create(other).await.0, StatusCode::CREATED);
         let mut elsewhere = http_cred(
             "ELSEWHERE",
@@ -25814,6 +25861,7 @@ pub(crate) mod tests {
             serde_json::json!({"type": "bearer"}),
         );
         elsewhere["value"] = "elsewhere-canary-tok-5544".into();
+        elsewhere["http"]["substitution"] = true.into();
         assert_eq!(x.create(elsewhere).await.0, StatusCode::CREATED);
         let mut hidden = http_cred(
             "HIDDEN",
@@ -25821,7 +25869,26 @@ pub(crate) mod tests {
             serde_json::json!({"type": "bearer"}),
         );
         hidden["scope"] = serde_json::json!({"kind": "workspaces", "workspaces": ["/nowhere"]});
+        hidden["http"]["substitution"] = true.into();
         assert_eq!(x.create(hidden).await.0, StatusCode::CREATED);
+        let mut not_opted = http_cred(
+            "NOT_OPTED",
+            &x.echo.base,
+            serde_json::json!({"type": "bearer"}),
+        );
+        not_opted["value"] = "not-opted-canary-1122".into();
+        assert_eq!(x.create(not_opted).await.0, StatusCode::CREATED);
+        let mut narrow = http_cred(
+            "NARROW",
+            &format!("{}/v9", x.echo.base),
+            serde_json::json!({"type": "bearer"}),
+        );
+        narrow["value"] = "narrow-canary-tok-3344".into();
+        narrow["http"]["substitution"] = true.into();
+        narrow["http"]["rules"] = serde_json::json!({"methods": ["GET"], "path_prefixes": ["/ok"]});
+        let (status, view) = x.create(narrow).await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+        assert_eq!(view["http"]["substitution"], true);
         assert_eq!(
             x.create(cred_secret(
                 "A_SECRET",
@@ -25861,7 +25928,14 @@ pub(crate) mod tests {
         assert!(!json.text().contains("other-canary"));
 
         let hits = x.echo.hits();
-        for name in ["ELSEWHERE", "HIDDEN", "A_SECRET", "MISSING"] {
+        for name in [
+            "ELSEWHERE",
+            "HIDDEN",
+            "A_SECRET",
+            "MISSING",
+            "GH",
+            "NOT_OPTED",
+        ] {
             let r = x
                 .fwd(
                     "GH",
@@ -25885,6 +25959,40 @@ pub(crate) mod tests {
         }
         assert_eq!(x.echo.hits(), hits);
         assert_eq!(other_server.hits(), 0);
+
+        let narrow_ok = x
+            .fwd("GH", "/v9/ok/x", &[("x-other", "{{cred:NARROW}}")])
+            .await;
+        assert_eq!(narrow_ok.upstream_status, Some(200), "{}", narrow_ok.text());
+        assert_eq!(
+            x.echo.last()["headers"]["x-other"],
+            "narrow-canary-tok-3344"
+        );
+        let narrow_post = x
+            .fwd_in(
+                &x.session,
+                "GH",
+                "POST",
+                "/v9/ok/x",
+                &[("x-other", "{{cred:NARROW}}")],
+                b"",
+            )
+            .await;
+        assert_eq!(narrow_post.error(), "substitution_denied");
+        let narrow_path = x
+            .fwd("GH", "/v9/no", &[("x-other", "{{cred:NARROW}}")])
+            .await;
+        assert_eq!(narrow_path.error(), "substitution_denied");
+        let used: Vec<String> = x
+            .events()
+            .await
+            .into_iter()
+            .filter(|(k, d)| k == "credential_used" && d.contains("\"via\":\"GH\""))
+            .map(|(_, d)| d)
+            .collect();
+        assert!(used.iter().any(|d| d.contains("\"OTHER\"")), "{used:?}");
+        assert!(used.iter().any(|d| d.contains("\"NARROW\"")), "{used:?}");
+        assert!(used.iter().all(|d| !d.contains("canary")), "{used:?}");
 
         let literal = x
             .fwd("GH", "/echo", &[("x-other", "{{cred:lower}} {{cred:OTHER")])
@@ -25982,7 +26090,7 @@ pub(crate) mod tests {
         assert_eq!(
             listed.credentials[0].usage,
             format!(
-                "$STORM_CRED_GH is a base URL for {}; send requests to it and Storm adds the credential",
+                "$STORM_CRED_GH is a base URL for {}; send requests to it and Storm adds the credential. What the upstream returns (a Set-Cookie, a token it issues) reaches you and is as good as the credential",
                 x.echo.base
             )
         );

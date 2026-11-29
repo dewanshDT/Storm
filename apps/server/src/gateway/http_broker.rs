@@ -195,22 +195,41 @@ pub fn origin(base: &str) -> Option<String> {
     ))
 }
 
-/// The query with every `name` parameter the agent sent dropped and the
-/// credential's own appended.
+/// The query with every `name` parameter the agent sent dropped (whatever
+/// its case, and whether `&` or `;` separates it) and the credential's own
+/// appended.
 pub fn query_with(query: Option<&str>, name: &str, value: &str) -> String {
     let mut out: Vec<String> = query
         .unwrap_or("")
-        .split('&')
+        .split(['&', ';'])
         .filter(|pair| !pair.is_empty())
         .filter(|pair| {
             let key = pair.split('=').next().unwrap_or("");
-            decode(&key.replace('+', " ")).as_deref() != Some(name)
+            !decode(&key.replace('+', " ")).is_some_and(|k| k.eq_ignore_ascii_case(name))
         })
         .map(str::to_string)
         .collect();
     let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
     out.push(format!("{name}={encoded}"));
     out.join("&")
+}
+
+/// The segments of `url` below `base`, as a rule sees them: `None` unless
+/// `url` is `base` or below it, by origin and by whole path segments.
+pub fn relative_segments(base: &str, url: &url::Url) -> Option<Vec<String>> {
+    let base = url::Url::parse(base).ok()?;
+    if base.scheme() != url.scheme()
+        || base.host_str() != url.host_str()
+        || base.port_or_known_default() != url.port_or_known_default()
+    {
+        return None;
+    }
+    let below: Vec<&str> = base.path().split('/').filter(|s| !s.is_empty()).collect();
+    let all: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+    if all.len() < below.len() || all.iter().zip(&below).any(|(a, b)| a != b) {
+        return None;
+    }
+    all[below.len()..].iter().map(|s| decode(s)).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -352,6 +371,36 @@ fn base64_middles(value: &[u8], url_safe: bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// The value as it is written inside a JSON string: `\/`, `\"` and `\\`
+/// only, or every character that is not a letter or digit as `\uXXXX` in
+/// either case of hex.
+fn json_variants(value: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(text) = std::str::from_utf8(value) else {
+        return Vec::new();
+    };
+    let mut short = String::new();
+    let (mut lower, mut upper) = (String::new(), String::new());
+    for c in text.chars() {
+        match c {
+            '/' => short.push_str("\\/"),
+            '"' => short.push_str("\\\""),
+            '\\' => short.push_str("\\\\"),
+            c => short.push(c),
+        }
+        if c.is_ascii_alphanumeric() {
+            lower.push(c);
+            upper.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                lower.push_str(&format!("\\u{u:04x}"));
+                upper.push_str(&format!("\\u{u:04X}"));
+            }
+        }
+    }
+    vec![short.into_bytes(), lower.into_bytes(), upper.into_bytes()]
+}
+
 /// Every way a value reaches a response: as it is, percent-encoded in either
 /// case, form-encoded, or base64 (both alphabets) inside anything.
 pub fn variants(value: &[u8]) -> Vec<Vec<u8>> {
@@ -362,6 +411,7 @@ pub fn variants(value: &[u8]) -> Vec<Vec<u8>> {
     all.push(pct(value, false, true));
     all.extend(base64_middles(value, false));
     all.extend(base64_middles(value, true));
+    all.extend(json_variants(value));
     let mut seen = HashSet::new();
     all.retain(|v| seen.insert(v.clone()));
     all
@@ -637,10 +687,56 @@ mod tests {
     #[test]
     fn a_query_credential_replaces_the_agents_parameter() {
         assert_eq!(
-            query_with(Some("a=1&key=evil&b=2&ke%79=evil2"), "key", "s e&c"),
+            query_with(
+                Some("a=1&key=evil&b=2&ke%79=evil2&KEY=e3;Key=e4"),
+                "key",
+                "s e&c"
+            ),
             "a=1&b=2&key=s+e%26c"
         );
         assert_eq!(query_with(None, "key", "v"), "key=v");
+    }
+
+    #[test]
+    fn json_writings_of_a_value_are_found() {
+        let value = b"to/ken+with\"q-0123456789";
+        let r = Redactor::new(&[("T", value.as_slice())]);
+        let slash = r#"{"v":"to\/ken+with\"q-0123456789"}"#;
+        assert!(
+            String::from_utf8(r.redact(slash.as_bytes()))
+                .unwrap()
+                .contains("redacted:T")
+        );
+        for body in [
+            r"to\u002fken\u002bwith\u0022q\u002d0123456789",
+            r"to\u002Fken\u002Bwith\u0022q\u002D0123456789",
+        ] {
+            let s = format!(r#"{{"v":"{body}"}}"#);
+            let out = String::from_utf8(r.redact(s.as_bytes())).unwrap();
+            assert!(out.contains("redacted:T"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_url_is_below_a_base_only_by_origin_and_path_segment() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let rel = |b: &str, s: &str| relative_segments(b, &u(s));
+        assert_eq!(
+            rel("https://a.example/v1", "https://a.example/v1"),
+            Some(vec![])
+        );
+        assert_eq!(
+            rel("https://a.example/v1/", "https://a.example/v1/x/y%20z"),
+            Some(vec!["x".to_string(), "y z".to_string()])
+        );
+        assert_eq!(
+            rel("https://a.example", "https://a.example/any"),
+            Some(vec!["any".to_string()])
+        );
+        assert_eq!(rel("https://a.example/v1", "https://a.example/v10/x"), None);
+        assert_eq!(rel("https://a.example/v1", "https://a.example/"), None);
+        assert_eq!(rel("https://a.example/v1", "https://b.example/v1/x"), None);
+        assert_eq!(rel("https://a.example/v1", "http://a.example/v1/x"), None);
     }
 
     #[test]

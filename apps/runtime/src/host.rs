@@ -246,7 +246,7 @@ pub struct StartCredentials {
 }
 
 /// What the loopback broker presents to the server as this host.
-struct BrokerAuth(Arc<Host>);
+struct BrokerAuth(Arc<Host>, String);
 
 impl crate::http_broker::Auth for BrokerAuth {
     fn token(&self) -> crate::http_broker::BoxFuture<'_, Option<String>> {
@@ -257,8 +257,32 @@ impl crate::http_broker::Auth for BrokerAuth {
         self.0.reauth.notify_one();
     }
 
-    fn identity_verified(&self) -> bool {
-        self.0.credential_identity() == crate::secret::IDENTITY_VERIFIED
+    fn peer_verified(&self, pids: Vec<i32>) -> crate::http_broker::BoxFuture<'_, bool> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            {
+                if pids.is_empty() || !self.0.peer_identity.verified() {
+                    return false;
+                }
+                let Some(leader) = self.0.leader_of(&self.1).await else {
+                    return false;
+                };
+                for pid in pids {
+                    let Ok(process) = crate::platform::peer::Process::open(pid) else {
+                        return false;
+                    };
+                    if verdict(Ok(process), Some(leader.clone())).await.is_err() {
+                        return false;
+                    }
+                }
+                true
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pids;
+                false
+            }
+        })
     }
 }
 
@@ -3641,7 +3665,7 @@ impl Host {
         let config = match crate::http_broker::Config::new(
             self.client.base(),
             session,
-            Arc::new(BrokerAuth(self.clone())),
+            Arc::new(BrokerAuth(self.clone(), session.to_string())),
         ) {
             Ok(c) => Arc::new(c),
             Err(e) => {

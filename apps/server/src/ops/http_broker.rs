@@ -234,17 +234,22 @@ fn is_authorization(name: &str) -> bool {
     name == "authorization"
 }
 
-/// What substituting `{{cred:NAME}}` into a request needs to decide.
+/// What substituting `{{cred:NAME}}` into a request needs to decide. A
+/// credential is replaced only when its owner opted it in, the request is
+/// one its own rules allow, to a URL under one of its own base URLs.
 struct Substituter<'a> {
     state: &'a Shared,
+    session: &'a str,
     eligible: &'a [Row],
     origin: &'a str,
+    method: &'a str,
+    dest: &'a url::Url,
     used: RefCell<Vec<(String, Secret)>>,
+    /// The credentials substituted, to be audited as used.
+    others: RefCell<Vec<Row>>,
 }
 
 impl Substituter<'_> {
-    /// The credential's value if another http credential of the session is
-    /// bound to this origin. Secrets have no binding and never qualify.
     fn value_of(&self, name: &str) -> Result<String, &'static str> {
         let denied = "substitution_denied";
         let row = self
@@ -255,17 +260,39 @@ impl Substituter<'_> {
         let Binding::Http(binding) = row.binding() else {
             return Err(denied);
         };
-        if !binding
+        let relative = binding
             .base_urls
             .iter()
-            .any(|u| broker::origin(u).as_deref() == Some(self.origin))
+            .filter(|u| broker::origin(u).as_deref() == Some(self.origin))
+            .find_map(|u| broker::relative_segments(u, self.dest));
+        let Some(relative) = relative else {
+            return Err(denied);
+        };
+        if !binding.substitution
+            || !broker::rules_allow(binding.rules.as_ref(), self.method, &relative)
         {
             return Err(denied);
+        }
+        let counted = self.others.borrow().iter().any(|o| o.id == row.id);
+        if !counted {
+            let allowed = self
+                .state
+                .gateway
+                .http_ledger
+                .lock()
+                .unwrap()
+                .request_allowed(self.session, &row.id, broker::REQUESTS_PER_MINUTE);
+            if !allowed {
+                return Err("rate_limited");
+            }
         }
         match open(self.state, row) {
             Some(Value::Token(t)) => {
                 let text = t.expose().to_string();
                 self.used.borrow_mut().push((name.to_string(), t));
+                if !counted {
+                    self.others.borrow_mut().push(row.clone());
+                }
                 Ok(text)
             }
             _ => Err(denied),
@@ -362,7 +389,13 @@ pub async fn forward(
     let Some(row) = named.filter(|r| r.kind() == Some(Kind::Http)) else {
         return Err(ctx.deny(None, name, "out_of_scope").await);
     };
-    let scope = scoped(state, &host.id, session_id, inbound.verified).map_err(Code::internal)?;
+    let scope = scoped(
+        state,
+        &host.id,
+        session_id,
+        inbound.verified && identity_ok(state, &host.id),
+    )
+    .map_err(Code::internal)?;
     if scope.unverified.contains(&row.name) {
         return Err(ctx.deny(Some(&row), name, "identity_unverified").await);
     }
@@ -373,6 +406,7 @@ pub async fn forward(
         base_urls,
         attach,
         rules,
+        ..
     }) = row.binding()
     else {
         return Err(Code::internal("an http credential without its binding"));
@@ -414,11 +448,18 @@ pub async fn forward(
         return Err(ctx.deny(Some(&row), name, "unusable").await);
     }
 
+    let Ok(dest) = broker::upstream_url(base, &target, None) else {
+        return Err(ctx.deny(Some(&row), name, "bad_url").await);
+    };
     let subs = Substituter {
         state,
+        session: session_id,
         eligible: &scope.rows,
         origin: &origin,
+        method: &method,
+        dest: &dest,
         used: RefCell::new(Vec::new()),
+        others: RefCell::new(Vec::new()),
     };
     let mut headers = reqwest::header::HeaderMap::new();
     let mut content_type: Option<String> = None;
@@ -579,6 +620,31 @@ pub async fn forward(
         );
     }
 
+    let others: Vec<Row> = subs.others.borrow().clone();
+    for other in &others {
+        let first = state
+            .gateway
+            .http_ledger
+            .lock()
+            .unwrap()
+            .use_is_new(session_id, &other.id, &origin);
+        if first {
+            let mut d = detail(other);
+            d["session"] = session_id.into();
+            d["host"] = host.id.clone().into();
+            d["destination"] = origin.clone().into();
+            d["via"] = row.name.clone().into();
+            let auth_db = state.auth_db.lock().await;
+            record(
+                &auth_db,
+                event::USED,
+                Some(&session.owner_user_id),
+                &now(),
+                d,
+            );
+        }
+    }
+
     let reqwest_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| Code::bad_request("bad_method"))?;
     let mut request = crate::gateway::upstream::http_client()
@@ -604,28 +670,40 @@ pub async fn forward(
             return Err(ctx.refuse(Some(&row), name, reason, code).await);
         }
     };
-    Ok(answer(upstream, &used_values))
+    match answer(upstream, &used_values) {
+        Ok(response) => Ok(response),
+        Err(reason) => Err(ctx
+            .refuse(Some(&row), name, reason, StatusCode::BAD_GATEWAY)
+            .await),
+    }
 }
 
 /// The upstream's answer for the host, every value used taken out.
-fn answer(upstream: reqwest::Response, used: &[(String, Vec<u8>)]) -> Response {
+///
+/// Every body is redacted, whatever its type, because a value the upstream
+/// repeats is readable in any of them. A body in an encoding this server
+/// cannot read through is refused instead. What the upstream itself returns
+/// (a `Set-Cookie`, an OAuth token it issues for the credential) is not a
+/// value the broker used, and reaches the agent: it is as good as the
+/// credential, for as long as it lives.
+fn answer(
+    upstream: reqwest::Response,
+    used: &[(String, Vec<u8>)],
+) -> Result<Response, &'static str> {
     let redactor = std::sync::Arc::new(Redactor::new(
         &used
             .iter()
             .map(|(n, v)| (n.as_str(), v.as_slice()))
             .collect::<Vec<_>>(),
     ));
-    let content_type = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
     let plain_encoding = upstream
         .headers()
         .get(reqwest::header::CONTENT_ENCODING)
         .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"));
-    let redact_body =
-        !redactor.is_empty() && plain_encoding && broker::is_text(content_type.as_deref());
+    if !plain_encoding {
+        return Err("encoded_response");
+    }
+    let redact_body = !redactor.is_empty();
     let mut response = Response::builder().status(StatusCode::OK);
     let out = response.headers_mut().expect("a fresh builder");
     out.insert(
@@ -677,9 +755,9 @@ fn answer(upstream: reqwest::Response, used: &[(String, Vec<u8>)]) -> Response {
         } else {
             Box::pin(counted)
         };
-    response
+    Ok(response
         .body(Body::from_stream(body))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+        .unwrap_or_else(|_| Response::new(Body::empty())))
 }
 
 /// Chunks with the values taken out, holding back only what could be the

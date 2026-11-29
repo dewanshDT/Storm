@@ -42,7 +42,8 @@ pub const REQUEST_MAX: u64 = 16 * 1024 * 1024;
 pub const RESPONSE_MAX: u64 = 64 * 1024 * 1024;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_CONNECTIONS: usize = 64;
 const MAX_HEADERS: usize = 100;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -59,8 +60,10 @@ const REFUSED: &str = "x-storm-refused";
 pub trait Auth: Send + Sync + 'static {
     fn token(&self) -> BoxFuture<'_, Option<String>>;
     fn unauthorized(&self);
-    /// Whether this host knows which session a connection is from.
-    fn identity_verified(&self) -> bool;
+    /// Whether every process holding a connection's client end is this
+    /// session's own: the same check a bridge connection gets. `false` for
+    /// no process found, on any failure, and wherever it cannot be asked.
+    fn peer_verified(&self, pids: Vec<i32>) -> BoxFuture<'_, bool>;
 }
 
 pub struct Config {
@@ -79,6 +82,7 @@ impl Config {
             auth,
             http: reqwest::Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })
     }
@@ -267,19 +271,34 @@ fn answer_code(body: &[u8]) -> String {
 async fn handle(
     config: Arc<Config>,
     token: Arc<str>,
+    verified: bool,
     request: Request<Incoming>,
 ) -> Result<Response<Body>, std::convert::Infallible> {
-    Ok(relay(&config, &token, request).await)
+    Ok(relay(&config, &token, verified, request).await)
 }
 
-async fn relay(config: &Config, token: &str, request: Request<Incoming>) -> Response<Body> {
+/// A refusal that also ends the connection: whoever got the token wrong
+/// does not keep a slot.
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+async fn relay(
+    config: &Config,
+    token: &str,
+    verified: bool,
+    request: Request<Incoming>,
+) -> Response<Body> {
     let (parts, body) = request.into_parts();
     if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
-        return refusal(StatusCode::BAD_REQUEST, "bad_request");
+        return closing(refusal(StatusCode::BAD_REQUEST, "bad_request"));
     }
     let (name, mut target) = match parse_path(parts.uri.path(), token) {
         Ok(p) => p,
-        Err(status) => return refusal(status, "not_found"),
+        Err(status) => return closing(refusal(status, "not_found")),
     };
     if let Some(query) = parts.uri.query() {
         target.push('?');
@@ -322,7 +341,7 @@ async fn relay(config: &Config, token: &str, request: Request<Incoming>) -> Resp
         .header(TARGET, target)
         .header(
             IDENTITY,
-            if config.auth.identity_verified() {
+            if verified {
                 crate::secret::IDENTITY_VERIFIED
             } else {
                 crate::secret::IDENTITY_UNVERIFIED
@@ -424,6 +443,74 @@ fn counted(
     )
 }
 
+/// Which processes hold the client end of a loopback connection: the socket
+/// is found by its address pair in `/proc/net/tcp`, then its holders by the
+/// descriptors they have open. Empty wherever that cannot be known, and
+/// then the connection is not verified.
+#[cfg(target_os = "linux")]
+pub fn peer_pids(
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+) -> Vec<i32> {
+    let (Some(std::net::SocketAddr::V4(peer)), Some(std::net::SocketAddr::V4(local))) =
+        (peer, local)
+    else {
+        return Vec::new();
+    };
+    let hex = |a: std::net::SocketAddrV4| {
+        format!(
+            "{:08X}:{:04X}",
+            u32::from_le_bytes(a.ip().octets()),
+            a.port()
+        )
+    };
+    let (mine, theirs) = (hex(peer), hex(local));
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return Vec::new();
+    };
+    let inode = table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        (f.len() > 9 && f[1] == mine && f[2] == theirs)
+            .then(|| f[9].parse::<u64>().ok())
+            .flatten()
+    });
+    let Some(inode) = inode.filter(|i| *i != 0) else {
+        return Vec::new();
+    };
+    let wanted = format!("socket:[{inode}]");
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in procs.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let holds = fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == wanted.as_str())
+        });
+        if holds {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn peer_pids(
+    _peer: Option<std::net::SocketAddr>,
+    _local: Option<std::net::SocketAddr>,
+) -> Vec<i32> {
+    Vec::new()
+}
+
 /// Serves until dropped: the connections it accepted are its own tasks and
 /// go with it.
 pub async fn serve(listener: TcpListener, token: String, config: Arc<Config>) {
@@ -433,7 +520,10 @@ pub async fn serve(listener: TcpListener, token: String, config: Arc<Config>) {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok((stream, _)) = accepted else {
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                };
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -450,7 +540,15 @@ async fn connection(
     config: Arc<Config>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let service = service_fn(move |request| handle(config.clone(), token.clone(), request));
+    let pids = tokio::task::spawn_blocking({
+        let (peer, local) = (stream.peer_addr().ok(), stream.local_addr().ok());
+        move || peer_pids(peer, local)
+    })
+    .await
+    .unwrap_or_default();
+    let verified = config.auth.peer_verified(pids).await;
+    let service =
+        service_fn(move |request| handle(config.clone(), token.clone(), verified, request));
     let served = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEAD_TIMEOUT)
@@ -548,6 +646,8 @@ mod tests {
 
     struct FakeAuth {
         refused: Arc<AtomicBool>,
+        verified: bool,
+        asked: Arc<Mutex<Vec<Vec<i32>>>>,
     }
 
     impl Auth for FakeAuth {
@@ -559,8 +659,9 @@ mod tests {
             self.refused.store(true, Ordering::SeqCst);
         }
 
-        fn identity_verified(&self) -> bool {
-            true
+        fn peer_verified(&self, pids: Vec<i32>) -> BoxFuture<'_, bool> {
+            self.asked.lock().unwrap().push(pids);
+            Box::pin(async move { self.verified })
         }
     }
 
@@ -569,14 +670,22 @@ mod tests {
         token: String,
         fake: Fake,
         unauthorized: Arc<AtomicBool>,
+        asked: Arc<Mutex<Vec<Vec<i32>>>>,
         _task: tokio::task::JoinHandle<()>,
     }
 
     async fn broker(reply: Reply) -> Broker {
+        broker_with(reply, true).await
+    }
+
+    async fn broker_with(reply: Reply, verified: bool) -> Broker {
         let fake = fake_server(reply).await;
         let unauthorized = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let auth = Arc::new(FakeAuth {
             refused: unauthorized.clone(),
+            verified,
+            asked: asked.clone(),
         });
         let config = Arc::new(Config::new(&fake.base, "ags_S1", auth).unwrap());
         let (listener, port) = bind().unwrap();
@@ -587,6 +696,7 @@ mod tests {
             token,
             fake,
             unauthorized,
+            asked,
             _task: task,
         }
     }
@@ -921,6 +1031,39 @@ mod tests {
         assert!(a.status == 431 || a.status == 400, "{}", a.status);
     }
 
+    #[tokio::test]
+    async fn a_connection_that_is_not_verified_says_so() {
+        let b = broker_with(ok(200, &[], b""), false).await;
+        let a = raw(b.port, &get(&format!("/c/{}/GH", b.token), ""), b"").await;
+        assert_eq!(a.status, 200);
+        assert_eq!(
+            b.fake.seen.lock().unwrap()[0].header(IDENTITY),
+            Some("unverified")
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(b.asked.lock().unwrap()[0], vec![std::process::id() as i32]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_ends_the_connection() {
+        let b = broker(ok(200, &[], b"")).await;
+        let a = raw(b.port, &get("/c/wrong/GH", ""), b"").await;
+        assert_eq!(a.status, 403);
+        assert_eq!(a.header("connection"), Some("close"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_holder_of_a_loopback_connection_is_found() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let pids = peer_pids(accepted.peer_addr().ok(), accepted.local_addr().ok());
+        assert_eq!(pids, vec![std::process::id() as i32]);
+        drop(client);
+        assert!(peer_pids(None, None).is_empty());
+    }
+
     #[test]
     fn the_server_url_is_built_by_segments() {
         struct None_;
@@ -929,8 +1072,8 @@ mod tests {
                 Box::pin(async { None })
             }
             fn unauthorized(&self) {}
-            fn identity_verified(&self) -> bool {
-                false
+            fn peer_verified(&self, _: Vec<i32>) -> BoxFuture<'_, bool> {
+                Box::pin(async { false })
             }
         }
         let c = Config::new("https://s.example:8443/", "ags_1", Arc::new(None_)).unwrap();
