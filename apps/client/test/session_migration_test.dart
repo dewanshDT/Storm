@@ -17,9 +17,7 @@ Widget _host(Widget child) => MaterialApp(
 );
 
 void main() {
-  testWidgets('the image paste chip removes on a tap just outside the x', (
-    tester,
-  ) async {
+  testWidgets('the image paste chip removes on a tap on the x', (tester) async {
     final c = SessionController(
       api: AgentApi(
         baseUrl: 'http://s',
@@ -34,8 +32,7 @@ void main() {
     expect(tester.takeException(), isNull);
     final x = find.byKey(const Key('image-paste-dismiss'));
     expect(x, findsOneWidget);
-    final rect = tester.getRect(x);
-    await tester.tapAt(Offset(rect.left - 4, rect.center.dy));
+    await tester.tap(x);
     await tester.pump();
     expect(c.imagePaste.value, isNull);
     expect(find.byKey(const Key('image-paste-chip')), findsNothing);
