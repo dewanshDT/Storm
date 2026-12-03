@@ -930,8 +930,8 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
             // is, so a focused terminal with the keyboard down keeps the room.
             if (!s.ended && c != null)
               AnimatedSize(
-                duration: t.duration,
-                curve: Curves.easeOut,
+                duration: t.durationOf(context),
+                curve: t.curve,
                 alignment: Alignment.topCenter,
                 child: keyboard
                     ? _ExtraKeys(terminal: c.terminal, onDone: _focus.unfocus)
@@ -1381,21 +1381,22 @@ class _WroteList extends ConsumerWidget {
         ),
       );
     }
-    return ListView(
+    return ListView.builder(
       padding: padding,
-      children: [
-        for (final w in list)
-          WroteRow(
-            key: Key('wrote-${w.noteId ?? w.path}'),
-            title: _wroteTitle(w),
-            crumb: noteCrumb(
-              vaults.where((v) => v.id == w.vaultId).firstOrNull?.name ?? '',
-              w.path,
-            ),
-            meta: _wroteMeta(w),
-            onTap: w.note == null ? null : () => onOpen(w.note!),
+      itemCount: list.length,
+      itemBuilder: (context, i) {
+        final w = list[i];
+        return WroteRow(
+          key: Key('wrote-${w.noteId ?? w.path}'),
+          title: _wroteTitle(w),
+          crumb: noteCrumb(
+            vaults.where((v) => v.id == w.vaultId).firstOrNull?.name ?? '',
+            w.path,
           ),
-      ],
+          meta: _wroteMeta(w),
+          onTap: w.note == null ? null : () => onOpen(w.note!),
+        );
+      },
     );
   }
 }
