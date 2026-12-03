@@ -7,77 +7,6 @@ import 'package:flutter/material.dart';
 import 'controls.dart';
 import 'tokens.dart';
 
-/// Active `accent` 600 on `accentSoft`; inactive `text3` 500. With [wrap],
-/// tabs that do not fit go on a second line rather than out of sight; without
-/// it the row scrolls sideways.
-class PanelTabs<T> extends StatelessWidget {
-  const PanelTabs({
-    super.key,
-    required this.tabs,
-    required this.selected,
-    required this.onSelected,
-    this.wrap = false,
-  });
-
-  final List<(T, String)> tabs;
-  final T selected;
-  final ValueChanged<T> onSelected;
-  final bool wrap;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.tokens;
-    final radius = BorderRadius.circular(t.rControl);
-    final items = [
-      for (final (value, label) in tabs)
-        Semantics(
-          selected: value == selected,
-          button: true,
-          label: label,
-          excludeSemantics: true,
-          onTap: () => onSelected(value),
-          child: Material(
-            color: value == selected ? t.accentSoft : Colors.transparent,
-            borderRadius: radius,
-            child: InkWell(
-              key: Key('panel-tab-$value'),
-              borderRadius: radius,
-              onTap: () => onSelected(value),
-              child: Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: t.sp * 1.5,
-                  vertical: t.sp * 0.75,
-                ),
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontFamily: StormTokens.sansFamily,
-                    fontSize: t.codeSize,
-                    fontWeight: value == selected
-                        ? FontWeight.w600
-                        : FontWeight.w500,
-                    color: value == selected ? t.accent : t.text3,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-    ];
-    if (wrap) {
-      return Wrap(spacing: t.sp * 0.5, runSpacing: t.sp * 0.5, children: items);
-    }
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          for (final item in items) ...[item, SizedBox(width: t.sp * 0.5)],
-        ],
-      ),
-    );
-  }
-}
-
 /// Mono uppercase keys over `text` values (the session's About).
 class KeyValueList extends StatelessWidget {
   const KeyValueList({super.key, required this.rows});
@@ -98,15 +27,7 @@ class KeyValueList extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  rows[i].$1.toUpperCase(),
-                  style: TextStyle(
-                    fontFamily: StormTokens.monoFamily,
-                    fontSize: t.labelSize,
-                    letterSpacing: t.labelSize * 0.08,
-                    color: t.text3,
-                  ),
-                ),
+                Text(rows[i].$1.toUpperCase(), style: t.labelStyle),
                 SizedBox(height: t.sp * 0.375),
                 Text(
                   rows[i].$2,
@@ -267,7 +188,7 @@ class MonoTag extends StatelessWidget {
         vertical: t.sp * 0.125,
       ),
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(t.rControl * 0.5),
+        borderRadius: BorderRadius.circular(t.rInner),
         border: Border.all(color: t.border, width: t.bw),
       ),
       child: Text(
