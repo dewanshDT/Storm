@@ -506,6 +506,10 @@ final directories = <_widgetbook.WidgetbookNode>[
             builder: _storm_widgetbook_use_cases_panels.panelTabsDefault,
           ),
           _widgetbook.WidgetbookUseCase(
+            name: 'long labels (scroll)',
+            builder: _storm_widgetbook_use_cases_panels.panelTabsScroll,
+          ),
+          _widgetbook.WidgetbookUseCase(
             name: 'long labels (wrap)',
             builder: _storm_widgetbook_use_cases_panels.panelTabsLong,
           ),
@@ -1271,6 +1275,10 @@ final directories = <_widgetbook.WidgetbookNode>[
           _widgetbook.WidgetbookUseCase(
             name: 'error',
             builder: _storm_widgetbook_use_cases_session_status.statusPillError,
+          ),
+          _widgetbook.WidgetbookUseCase(
+            name: 'long label',
+            builder: _storm_widgetbook_use_cases_session_status.statusPillLong,
           ),
         ],
       ),
