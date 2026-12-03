@@ -14,7 +14,8 @@ import '../router.dart';
 import '../state/app_state.dart';
 import '../state/terminal_prefs.dart';
 import '../ui/breakpoints.dart';
-import '../ui/controls.dart' show StormToggle;
+import '../ui/buttons.dart';
+import '../ui/cards.dart';
 import '../ui/markdown/storm_markdown_view.dart';
 import '../ui/note_header.dart' show DrawerToggle;
 import '../ui/panels.dart';
@@ -23,6 +24,8 @@ import '../ui/settings/settings_widgets.dart' show TextAction;
 import '../ui/shell/nav_bubble.dart' show keyboardIsOpen;
 import '../ui/shell/storm_scaffold.dart' show StormChrome;
 import '../ui/states.dart';
+import '../ui/tags.dart' show OutlineTag;
+import '../ui/tappable.dart';
 import '../ui/decision_strip.dart' show DecisionLayout;
 import '../ui/surfaces.dart' show showStormSheet;
 import '../ui/tokens.dart';
@@ -312,18 +315,14 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
       default:
     }
     if (ref.watch(spawnOnAskProvider(_id)) && showsSpawnSwitch(s)) {
-      return Container(
+      return Hairline(
         padding: EdgeInsets.fromLTRB(
           t.sp * 2,
           t.sp * 1.5,
           t.sp * 2,
           t.sp * 1.5,
         ),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(color: t.border, width: t.bw),
-          ),
-        ),
+        bottom: true,
         child: SpawnOnConfirm(
           session: s,
           host: host,
@@ -541,17 +540,13 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
             ),
           ),
         if (s.ended)
-          Container(
+          Hairline(
             key: const Key('ended-footer'),
             padding: EdgeInsets.symmetric(
               horizontal: t.sp * 2.5,
               vertical: t.sp * 1.25,
             ),
-            decoration: BoxDecoration(
-              border: Border(
-                top: BorderSide(color: t.border, width: t.bw),
-              ),
-            ),
+            top: true,
             child: Text(
               '${endedLine(s)} · scrollback kept until you dismiss it',
               style: agentMono(t, size: t.labelSize * 1.09),
@@ -600,17 +595,13 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
     required bool inspectorOpen,
   }) {
     final t = context.tokens;
-    return Container(
+    return Hairline(
       key: const Key('session-bar'),
       padding: EdgeInsets.symmetric(
         horizontal: t.sp * 2.5,
         vertical: t.sp * 1.75,
       ),
-      decoration: BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: t.border, width: t.bw),
-        ),
-      ),
+      bottom: true,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -654,37 +645,34 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
               ),
               SizedBox(width: t.sp),
               if (!s.ended)
-                _HeaderButton(
+                StormButton.outline(
                   key: const Key('end-session'),
                   label: 'End',
-                  color: t.text2,
-                  outlined: true,
-                  onTap: () => _askEnd(s),
+                  onPressed: () => _askEnd(s),
                 )
               else ...[
                 if (_canResume(s)) ...[
-                  _HeaderButton(
+                  StormButton(
                     key: const Key('resume-session'),
                     label: 'Resume',
+                    kind: StormButtonKind.outline,
                     color: t.accent,
-                    outlined: true,
-                    onTap: _resuming ? null : () => _resume(s),
+                    onPressed: _resuming ? null : () => _resume(s),
                   ),
                   SizedBox(width: t.sp * 0.5),
                 ],
-                _HeaderButton(
+                StormButton(
                   key: const Key('run-again'),
                   label: 'Run again',
+                  kind: StormButtonKind.outline,
                   color: _canResume(s) ? t.text2 : t.accent,
-                  outlined: true,
-                  onTap: () => _runAgain(s),
+                  onPressed: () => _runAgain(s),
                 ),
                 SizedBox(width: t.sp * 0.5),
-                _HeaderButton(
+                StormButton.text(
                   key: const Key('dismiss-session'),
                   label: 'Dismiss',
-                  color: t.text2,
-                  onTap: () => _dismiss(s),
+                  onPressed: () => _dismiss(s),
                 ),
               ],
             ],
@@ -846,18 +834,14 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Container(
+          Hairline(
             padding: EdgeInsets.fromLTRB(
               t.sp * 2,
               t.sp * 0.75,
               t.sp * 0.75,
               t.sp * 0.75,
             ),
-            decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(color: t.border, width: t.bw),
-              ),
-            ),
+            bottom: true,
             child: Row(
               children: [
                 Expanded(
@@ -957,18 +941,14 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
                       ),
               ),
             if (s.ended)
-              Container(
+              Hairline(
                 padding: EdgeInsets.fromLTRB(
                   t.sp * 2,
                   t.sp * 1.5,
                   t.sp * 2,
                   t.sp * 1.5,
                 ),
-                decoration: BoxDecoration(
-                  border: Border(
-                    top: BorderSide(color: t.border, width: t.bw),
-                  ),
-                ),
+                top: true,
                 child: SafeArea(
                   top: false,
                   minimum: EdgeInsets.only(bottom: t.sp * 2),
@@ -976,29 +956,39 @@ class _SessionScreenState extends ConsumerState<SessionScreen> {
                     children: [
                       if (_canResume(s)) ...[
                         Expanded(
-                          child: _BarButton(
+                          child: StormButton(
                             key: const Key('resume-session'),
                             label: 'Resume',
-                            primary: true,
-                            onTap: _resuming ? null : () => _resume(s),
+                            expand: true,
+                            density: StormDensity.comfortable,
+                            onPressed: _resuming ? null : () => _resume(s),
                           ),
                         ),
                         SizedBox(width: t.sp),
                       ],
                       Expanded(
-                        child: _BarButton(
+                        child: StormButton(
                           key: const Key('run-again'),
                           label: 'Run again',
-                          primary: !_canResume(s),
-                          onTap: () => _runAgain(s),
+                          kind: _canResume(s)
+                              ? StormButtonKind.outline
+                              : StormButtonKind.primary,
+                          color: _canResume(s) ? t.text2 : null,
+                          expand: true,
+                          density: StormDensity.comfortable,
+                          onPressed: () => _runAgain(s),
                         ),
                       ),
                       SizedBox(width: t.sp),
                       Expanded(
-                        child: _BarButton(
+                        child: StormButton(
                           key: const Key('dismiss-session'),
                           label: 'Dismiss',
-                          onTap: () => _dismiss(s),
+                          kind: StormButtonKind.outline,
+                          color: t.text2,
+                          expand: true,
+                          density: StormDensity.comfortable,
+                          onPressed: () => _dismiss(s),
                         ),
                       ),
                     ],
@@ -1107,61 +1097,6 @@ class _Quiet extends StatelessWidget {
   }
 }
 
-/// End, Run again and Dismiss in the session header: small, 13px.
-class _HeaderButton extends StatelessWidget {
-  const _HeaderButton({
-    super.key,
-    required this.label,
-    required this.color,
-    required this.onTap,
-    this.outlined = false,
-  });
-
-  final String label;
-  final Color color;
-  final VoidCallback? onTap;
-  final bool outlined;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.tokens;
-    final radius = BorderRadius.circular(t.rControl);
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      onTap: onTap,
-      child: Material(
-        color: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: radius,
-          side: outlined
-              ? BorderSide(color: t.border, width: t.bw)
-              : BorderSide.none,
-        ),
-        child: InkWell(
-          borderRadius: radius,
-          onTap: onTap,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: t.sp * 1.25,
-              vertical: t.sp * 0.625,
-            ),
-            child: Text(
-              label,
-              style: TextStyle(
-                fontFamily: StormTokens.sansFamily,
-                fontSize: t.codeSize,
-                color: color,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 /// "Running · Claude Code · Gateway spec · wrote 2": the phone header's
 /// second line.
 String phoneHeaderMeta(AgentSession s) => [
@@ -1188,154 +1123,83 @@ class _PhoneHeader extends ConsumerWidget {
     final s = session;
     final meta = phoneHeaderMeta(s);
     final crew = ref.watch(agentOverviewProvider).value?.crewOf(s);
-    return Semantics(
-      button: true,
-      label: '${s.displayName}, $meta, details',
-      excludeSemantics: true,
+    return Tappable(
+      key: const Key('session-header'),
+      semanticLabel: '${s.displayName}, $meta, details',
       onTap: onTap,
-      child: GestureDetector(
-        key: const Key('session-header'),
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                SessionHeaderDot(session: s, size: t.sp * 0.875),
-                SizedBox(width: t.sp * 0.75),
-                Flexible(
-                  child: Text(
-                    s.displayName,
-                    key: const Key('session-name'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontFamily: StormTokens.sansFamily,
-                      fontSize: t.bodySize * 0.94,
-                      fontWeight: FontWeight.w600,
-                      height: 1.25,
-                      color: t.text,
-                    ),
-                  ),
-                ),
-                SizedBox(width: t.sp * 0.75),
-                Text(
-                  '▾',
+      minHitSize: 0,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              SessionHeaderDot(session: s, size: t.sp * 0.875),
+              SizedBox(width: t.sp * 0.75),
+              Flexible(
+                child: Text(
+                  s.displayName,
+                  key: const Key('session-name'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: t.labelSize,
-                    height: 1,
-                    color: t.text3,
+                    fontFamily: StormTokens.sansFamily,
+                    fontSize: t.bodySize * 0.94,
+                    fontWeight: FontWeight.w600,
+                    height: 1.25,
+                    color: t.text,
                   ),
                 ),
-              ],
-            ),
-            SizedBox(height: t.sp * 0.25),
-            // The crew chip and role tag ride the meta line (138-5); each
-            // gives way in proportion when the three don't fit.
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Flexible(
-                  flex: 4,
-                  child: Text(
-                    meta,
-                    key: const Key('session-meta'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: agentMono(t, size: 11).copyWith(height: 1.3),
-                  ),
-                ),
-                if (crew != null) ...[
-                  SizedBox(width: t.sp * 0.75),
-                  Flexible(
-                    flex: 3,
-                    child: LayoutBuilder(
-                      key: const Key('phone-crew-chip'),
-                      builder: (context, box) =>
-                          CrewChip(crew: crew, maxWidth: box.maxWidth),
-                    ),
-                  ),
-                ],
-                if (s.role case final role?) ...[
-                  SizedBox(width: t.sp * 0.75),
-                  Flexible(
-                    flex: 2,
-                    child: RoleTag(role: role, launchRole: s.launchRole),
-                  ),
-                ],
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// A half-width phone button: Run again, Dismiss, Cancel, End session.
-class _BarButton extends StatelessWidget {
-  const _BarButton({
-    super.key,
-    required this.label,
-    required this.onTap,
-    this.primary = false,
-    this.danger = false,
-    this.dangerText = false,
-  });
-
-  final String label;
-  final VoidCallback? onTap;
-  final bool primary;
-  final bool danger;
-  final bool dangerText;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.tokens;
-    final radius = BorderRadius.circular(t.rControl);
-    final fill = primary
-        ? t.accent
-        : danger
-        ? t.danger
-        : Colors.transparent;
-    final ink = primary || danger
-        ? t.onAccent
-        : dangerText
-        ? t.danger
-        : t.text2;
-    return Semantics(
-      button: true,
-      label: label,
-      excludeSemantics: true,
-      onTap: onTap,
-      child: Material(
-        color: fill,
-        shape: RoundedRectangleBorder(
-          borderRadius: radius,
-          side: primary || danger
-              ? BorderSide.none
-              : BorderSide(color: t.border, width: t.bw),
-        ),
-        child: InkWell(
-          borderRadius: radius,
-          onTap: onTap,
-          child: Padding(
-            padding: EdgeInsets.symmetric(vertical: t.sp * 1.5),
-            child: Text(
-              label,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontFamily: StormTokens.sansFamily,
-                fontSize: t.uiSize,
-                fontWeight: primary ? FontWeight.w500 : FontWeight.w400,
-                color: ink,
               ),
-            ),
+              SizedBox(width: t.sp * 0.75),
+              Text(
+                '▾',
+                style: TextStyle(
+                  fontSize: t.labelSize,
+                  height: 1,
+                  color: t.text3,
+                ),
+              ),
+            ],
           ),
-        ),
+          SizedBox(height: t.sp * 0.25),
+          // The crew chip and role tag ride the meta line (138-5); each
+          // gives way in proportion when the three don't fit.
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Flexible(
+                flex: 4,
+                child: Text(
+                  meta,
+                  key: const Key('session-meta'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: agentMono(t, size: 11).copyWith(height: 1.3),
+                ),
+              ),
+              if (crew != null) ...[
+                SizedBox(width: t.sp * 0.75),
+                Flexible(
+                  flex: 3,
+                  child: LayoutBuilder(
+                    key: const Key('phone-crew-chip'),
+                    builder: (context, box) =>
+                        CrewChip(crew: crew, maxWidth: box.maxWidth),
+                  ),
+                ),
+              ],
+              if (s.role case final role?) ...[
+                SizedBox(width: t.sp * 0.75),
+                Flexible(
+                  flex: 2,
+                  child: RoleTag(role: role, launchRole: s.launchRole),
+                ),
+              ],
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -1374,11 +1238,6 @@ class _NotePanel extends ConsumerWidget {
     void open() => context.go(Routes.note(at.vaultId, at.noteId));
     final shown =
         title ?? (n == null ? '' : noteTitleOf(n.meta.title, n.meta.path));
-    final accent = TextStyle(
-      fontFamily: StormTokens.sansFamily,
-      fontSize: t.codeSize,
-      color: t.accent,
-    );
     return SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(t.sp * 2, t.sp * 2.75, t.sp * 2, t.sp * 5),
       child: Column(
@@ -1388,16 +1247,13 @@ class _NotePanel extends ConsumerWidget {
             builder: (context, box) => Row(
               children: [
                 if (onBack != null) ...[
-                  Semantics(
+                  TextAction(
+                    key: const Key('back-to-wrote'),
+                    label: '‹ Wrote',
+                    semanticLabel: 'Back to Wrote',
+                    accent: true,
                     link: true,
-                    label: 'Back to Wrote',
-                    excludeSemantics: true,
                     onTap: onBack,
-                    child: GestureDetector(
-                      key: const Key('back-to-wrote'),
-                      onTap: onBack,
-                      child: Text('‹ Wrote', style: accent),
-                    ),
                   ),
                   SizedBox(width: t.sp),
                 ],
@@ -1411,21 +1267,14 @@ class _NotePanel extends ConsumerWidget {
                 ),
                 ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: box.maxWidth / 2),
-                  child: Semantics(
+                  child: TextAction(
+                    key: const Key('open-in-notes'),
+                    label: 'Open in Notes ›',
+                    semanticLabel: 'Open in Notes',
+                    accent: true,
                     link: true,
-                    label: 'Open in Notes',
-                    excludeSemantics: true,
+                    oneLine: true,
                     onTap: open,
-                    child: GestureDetector(
-                      key: const Key('open-in-notes'),
-                      onTap: open,
-                      child: Text(
-                        'Open in Notes ›',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: accent,
-                      ),
-                    ),
                   ),
                 ),
               ],
@@ -1536,80 +1385,17 @@ class _WroteList extends ConsumerWidget {
       padding: padding,
       children: [
         for (final w in list)
-          _WroteRow(
-            write: w,
-            vault:
-                vaults.where((v) => v.id == w.vaultId).firstOrNull?.name ?? '',
+          WroteRow(
+            key: Key('wrote-${w.noteId ?? w.path}'),
+            title: _wroteTitle(w),
+            crumb: noteCrumb(
+              vaults.where((v) => v.id == w.vaultId).firstOrNull?.name ?? '',
+              w.path,
+            ),
+            meta: _wroteMeta(w),
             onTap: w.note == null ? null : () => onOpen(w.note!),
           ),
       ],
-    );
-  }
-}
-
-class _WroteRow extends StatelessWidget {
-  const _WroteRow({required this.write, required this.vault, this.onTap});
-
-  final SessionWrite write;
-  final String vault;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.tokens;
-    final w = write;
-    final radius = BorderRadius.circular(t.rControl);
-    return Semantics(
-      button: onTap != null,
-      label: '${_wroteTitle(w)}, ${_wroteMeta(w)}',
-      excludeSemantics: true,
-      onTap: onTap,
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: radius,
-        child: InkWell(
-          key: Key('wrote-${w.noteId ?? w.path}'),
-          borderRadius: radius,
-          hoverColor: t.surface,
-          onTap: onTap,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: t.sp * 1.5,
-              vertical: t.sp * 1.25,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _wroteTitle(w),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontFamily: StormTokens.sansFamily,
-                          fontSize: t.uiSize,
-                          color: t.text,
-                        ),
-                      ),
-                      SizedBox(height: t.sp * 0.25),
-                      Text(
-                        noteCrumb(vault, w.path),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: agentMono(t),
-                      ),
-                    ],
-                  ),
-                ),
-                SizedBox(width: t.sp),
-                Text(_wroteMeta(w), style: agentMono(t)),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -2152,38 +1938,25 @@ class _DetailsState extends ConsumerState<SessionDetailsSheet> {
           children: [
             Text('STARTED FROM', style: label),
             SizedBox(height: t.sp * 0.75),
-            Semantics(
-              button: true,
-              label: 'Open ${s.context!.title}',
-              excludeSemantics: true,
+            StormCard(
+              key: const Key('details-context'),
+              color: Colors.transparent,
+              radius: t.rControl,
+              padding: EdgeInsets.symmetric(
+                horizontal: t.sp * 1.5,
+                vertical: t.sp * 1.25,
+              ),
+              semanticLabel: 'Open ${s.context!.title}',
               onTap: () => widget.onOpenNote((
                 vaultId: s.context!.vaultId,
                 noteId: s.context!.noteId,
               )),
-              child: InkWell(
-                key: const Key('details-context'),
-                onTap: () => widget.onOpenNote((
-                  vaultId: s.context!.vaultId,
-                  noteId: s.context!.noteId,
-                )),
-                borderRadius: BorderRadius.circular(t.rControl),
-                child: Container(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: t.sp * 1.5,
-                    vertical: t.sp * 1.25,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(t.rControl),
-                    border: Border.all(color: t.border, width: t.bw),
-                  ),
-                  child: Text(
-                    '▤ ${s.context!.title} ›',
-                    style: TextStyle(
-                      fontFamily: StormTokens.sansFamily,
-                      fontSize: t.uiSize * 1.05,
-                      color: t.text,
-                    ),
-                  ),
+              child: Text(
+                '▤ ${s.context!.title} ›',
+                style: TextStyle(
+                  fontFamily: StormTokens.sansFamily,
+                  fontSize: t.uiSize * 1.05,
+                  color: t.text,
                 ),
               ),
             ),
@@ -2208,39 +1981,29 @@ class _DetailsState extends ConsumerState<SessionDetailsSheet> {
             )
           else
             for (final w in writes)
-              Semantics(
-                button: w.note != null,
-                label: '${_wroteTitle(w)}, ${_wroteMeta(w)}',
-                excludeSemantics: true,
+              Tappable(
+                semanticLabel: '${_wroteTitle(w)}, ${_wroteMeta(w)}',
+                minHitSize: 0,
                 onTap: w.note == null ? null : () => widget.onOpenNote(w.note!),
-                child: InkWell(
-                  onTap: w.note == null
-                      ? null
-                      : () => widget.onOpenNote(w.note!),
-                  child: Container(
-                    padding: EdgeInsets.symmetric(vertical: t.sp * 1.25),
-                    decoration: BoxDecoration(
-                      border: Border(
-                        bottom: BorderSide(color: t.border, width: t.bw),
-                      ),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            _wroteTitle(w),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontFamily: StormTokens.sansFamily,
-                              fontSize: t.uiSize * 1.05,
-                              color: t.text,
-                            ),
+                child: Hairline(
+                  padding: EdgeInsets.symmetric(vertical: t.sp * 1.25),
+                  bottom: true,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _wroteTitle(w),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: StormTokens.sansFamily,
+                            fontSize: t.uiSize * 1.05,
+                            color: t.text,
                           ),
                         ),
-                        Text(_wroteMeta(w), style: agentMono(t)),
-                      ],
-                    ),
+                      ),
+                      Text(_wroteMeta(w), style: agentMono(t)),
+                    ],
                   ),
                 ),
               ),
@@ -2269,19 +2032,25 @@ class _DetailsState extends ConsumerState<SessionDetailsSheet> {
           Row(
             children: [
               Expanded(
-                child: _BarButton(
+                child: StormButton(
                   key: const Key('confirm-cancel'),
                   label: 'Cancel',
-                  onTap: () => setState(() => _confirm = false),
+                  kind: StormButtonKind.outline,
+                  color: t.text2,
+                  expand: true,
+                  density: StormDensity.comfortable,
+                  onPressed: () => setState(() => _confirm = false),
                 ),
               ),
               SizedBox(width: t.sp),
               Expanded(
-                child: _BarButton(
+                child: StormButton(
                   key: const Key('confirm-action'),
                   label: 'End session',
-                  danger: true,
-                  onTap: _ending
+                  kind: StormButtonKind.danger,
+                  expand: true,
+                  density: StormDensity.comfortable,
+                  onPressed: _ending
                       ? null
                       : () async {
                           setState(() => _ending = true);
@@ -2298,11 +2067,14 @@ class _DetailsState extends ConsumerState<SessionDetailsSheet> {
             ],
           ),
         ] else
-          _BarButton(
+          StormButton(
             key: const Key('end-session'),
             label: 'End session',
-            dangerText: true,
-            onTap: () {
+            kind: StormButtonKind.outline,
+            color: t.danger,
+            expand: true,
+            density: StormDensity.comfortable,
+            onPressed: () {
               final o = ref.read(agentOverviewProvider).value;
               final kids =
                   o != null && childrenOf(o, s.id).any((k) => !k.ended);
@@ -2516,56 +2288,30 @@ class ImagePasteChip extends StatelessWidget {
             (state.count > 1
                 ? 'Pasting ${state.count} images…'
                 : 'Pasting image…');
-        return Container(
+        return OutlineTag(
           key: const Key('image-paste-chip'),
+          label: label,
+          mono: false,
+          color: error == null ? t.text2 : t.danger,
+          fill: t.surface2,
+          borderColor: error == null ? t.border : t.danger,
+          radius: t.rControl,
           padding: EdgeInsets.fromLTRB(
             t.sp * 1.5,
             t.sp * 0.75,
             t.sp * 0.75,
             t.sp * 0.75,
           ),
-          decoration: BoxDecoration(
-            color: t.surface2,
-            borderRadius: BorderRadius.circular(t.rControl),
-            border: Border.all(
-              color: error == null ? t.border : t.danger,
-              width: t.bw,
+          trailingGap: t.sp,
+          trailing: Tappable(
+            key: const Key('image-paste-dismiss'),
+            semanticLabel: error == null ? 'Cancel the paste' : 'Remove image',
+            onTap: controller.dismissPaste,
+            borderRadius: BorderRadius.circular(t.rControl * 0.6),
+            child: Padding(
+              padding: EdgeInsets.all(t.sp * 0.5),
+              child: Icon(LucideIcons.x, size: t.labelSize + 2, color: t.text3),
             ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontFamily: StormTokens.sansFamily,
-                    fontSize: t.labelSize + 1,
-                    color: error == null ? t.text2 : t.danger,
-                  ),
-                ),
-              ),
-              SizedBox(width: t.sp),
-              Semantics(
-                button: true,
-                label: error == null ? 'Cancel the paste' : 'Dismiss',
-                excludeSemantics: true,
-                onTap: controller.dismissPaste,
-                child: InkWell(
-                  key: const Key('image-paste-dismiss'),
-                  onTap: controller.dismissPaste,
-                  borderRadius: BorderRadius.circular(t.rControl * 0.6),
-                  child: Padding(
-                    padding: EdgeInsets.all(t.sp * 0.5),
-                    child: Icon(
-                      LucideIcons.x,
-                      size: t.labelSize + 2,
-                      color: t.text3,
-                    ),
-                  ),
-                ),
-              ),
-            ],
           ),
         );
       },
