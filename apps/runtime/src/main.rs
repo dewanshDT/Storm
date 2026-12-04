@@ -135,6 +135,8 @@ enum Command {
         #[arg(long)]
         plugin: bool,
     },
+    #[command(about = storm_runtime::secret::ABOUT, long_about = storm_runtime::secret::LONG_ABOUT)]
+    Secret(storm_runtime::secret::Args),
     /// Install this host as a system service, as root. macOS: creates the
     /// `_stormruntime` account and `/Library/StormRuntime`, and loads the
     /// LaunchDaemon, which runs the host once it is enrolled. Windows (in an
@@ -261,6 +263,7 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Secret(args) => std::process::exit(storm_runtime::secret::run(args)),
         Command::HarnessSession { id } => {
             storm_runtime::harness::report(id);
             Ok(())

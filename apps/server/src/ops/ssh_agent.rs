@@ -149,13 +149,21 @@ fn in_scope_ssh(state: &Shared, host: &Host, session_id: &str) -> Result<Vec<Row
 
 /// `GET /v1/runtime/sessions/{id}/credentials/ssh/keys`: the public halves
 /// the session's agent offers.
-pub async fn keys(state: &Shared, host: &Host, session_id: &str) -> Result<Keys, Code> {
+pub async fn keys(
+    state: &Shared,
+    host: &Host,
+    session_id: &str,
+    verified: bool,
+) -> Result<Keys, Code> {
     let record = own_session(state, host, session_id)?;
     if record.status != "running" {
         return Err(Code::new(StatusCode::CONFLICT, "not_running"));
     }
     let keys = in_scope_ssh(state, host, session_id)?
         .into_iter()
+        // A host that cannot prove who connects is not offered a key it
+        // would be refused a signature for.
+        .filter(|row| verified || row.scope_kind != "workspaces")
         .filter_map(|row| {
             Some(KeyView {
                 public_key: row.public_key?,
@@ -214,6 +222,7 @@ pub async fn sign(
     host: &Host,
     session_id: &str,
     body: SignBody,
+    verified: bool,
 ) -> Result<Signed, Code> {
     let session = own_session(state, host, session_id)?;
     let ctx = Ctx {
@@ -241,6 +250,16 @@ pub async fn sign(
     if !usable {
         return Err(ctx
             .refuse(Some(&row), &row.name, "out_of_scope", StatusCode::NOT_FOUND)
+            .await);
+    }
+    if !verified && row.scope_kind == "workspaces" {
+        return Err(ctx
+            .refuse(
+                Some(&row),
+                &row.name,
+                "identity_unverified",
+                StatusCode::FORBIDDEN,
+            )
             .await);
     }
     let (Some(public), Binding::Ssh(binding)) = (row.public_key.as_deref(), row.binding()) else {

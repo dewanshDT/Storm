@@ -433,6 +433,21 @@ pub fn router(state: Shared, mcp: crate::mcp::McpOptions) -> Router {
                 crate::ops::ssh_agent::BODY_LIMIT,
             )),
         )
+        // Credentials a running session may use (decision 165-4).
+        .route(
+            "/v1/runtime/sessions/{id}/credentials/secret/{name}",
+            get(runtime_secret_pull),
+        )
+        .route(
+            "/v1/runtime/sessions/{id}/credential-sets/{set}",
+            get(runtime_secret_set_pull),
+        )
+        .route(
+            "/v1/runtime/sessions/{id}/credentials/secret",
+            post(runtime_secret_generate).layer(axum::extract::DefaultBodyLimit::max(
+                crate::ops::secret_host::MAX_GENERATE_BODY,
+            )),
+        )
         // Agent installs (decision 133): a job's progress, and a host's own
         // automatic update (133-5).
         .route("/v1/runtime/agents/jobs", post(runtime_start_agent_job))
@@ -2775,9 +2790,11 @@ async fn runtime_provider_credential(
 async fn runtime_ssh_keys(
     State(state): State<Shared>,
     Extension(auth): Extension<HostAuth>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let keys = crate::ops::ssh_agent::keys(&state, &auth.host, &id).await?;
+    let keys =
+        crate::ops::ssh_agent::keys(&state, &auth.host, &id, identity_verified(&headers)).await?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(keys),
@@ -2785,17 +2802,93 @@ async fn runtime_ssh_keys(
         .into_response())
 }
 
+/// Whether the host says it can prove who connects to its socket. A host
+/// that says nothing is treated as unable to.
+fn identity_verified(headers: &HeaderMap) -> bool {
+    headers
+        .get(crate::ops::secret_host::IDENTITY_HEADER)
+        .is_some_and(|v| v == "verified")
+}
+
+async fn runtime_secret_pull(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Response, crate::gateway::provider::Code> {
+    let pulled = crate::ops::secret_host::pull_secret(
+        &state,
+        &auth.host,
+        &id,
+        &name,
+        identity_verified(&headers),
+    )
+    .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(pulled),
+    )
+        .into_response())
+}
+
 async fn runtime_ssh_sign(
     State(state): State<Shared>,
     Extension(auth): Extension<HostAuth>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult<Response> {
     let body = crate::ops::ssh_agent::SignBody::parse(&body)?;
-    let signed = crate::ops::ssh_agent::sign(&state, &auth.host, &id, body).await?;
+    let signed =
+        crate::ops::ssh_agent::sign(&state, &auth.host, &id, body, identity_verified(&headers))
+            .await?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(signed),
+    )
+        .into_response())
+}
+
+async fn runtime_secret_set_pull(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    headers: HeaderMap,
+    Path((id, set)): Path<(String, String)>,
+) -> Result<Response, crate::gateway::provider::Code> {
+    let pulled = crate::ops::secret_host::pull_set(
+        &state,
+        &auth.host,
+        &id,
+        &set,
+        identity_verified(&headers),
+    )
+    .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(pulled),
+    )
+        .into_response())
+}
+
+async fn runtime_secret_generate(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Response, crate::gateway::provider::Code> {
+    let made = crate::ops::secret_host::generate(
+        &state,
+        &auth.host,
+        &id,
+        &body,
+        identity_verified(&headers),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(made),
     )
         .into_response())
 }
@@ -25084,5 +25177,9 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    mod secret_host_tests {
+        include!("ops/secret_host_tests.rs");
     }
 }
