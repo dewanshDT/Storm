@@ -242,12 +242,21 @@ class StormToggle extends StatelessWidget {
 }
 
 class ChoiceOption<T> {
-  const ChoiceOption(this.value, this.label, {this.leading, this.key});
+  const ChoiceOption(
+    this.value,
+    this.label, {
+    this.leading,
+    this.key,
+    this.enabled = true,
+  });
 
   final T value;
   final String label;
   final Widget? leading;
   final Key? key;
+
+  /// A choice shown but not takeable: dimmed, and taps do nothing.
+  final bool enabled;
 }
 
 /// Outline chips; the selected one is `accent` on `accentSoft`.
@@ -282,7 +291,9 @@ class ChoiceChips<T> extends StatelessWidget {
             option: o,
             selected: o.value == selected,
             dense: dense,
-            onTap: onSelected == null ? null : () => onSelected!(o.value),
+            onTap: onSelected == null || !o.enabled
+                ? null
+                : () => onSelected!(o.value),
           ),
       ],
     );
@@ -310,37 +321,44 @@ class _Chip<T> extends StatelessWidget {
     return Semantics(
       selected: selected,
       button: true,
-      child: Material(
-        color: selected ? t.accentSoft : Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: radius,
-          side: BorderSide(color: selected ? t.accent : t.border, width: t.bw),
-        ),
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: radius,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: t.sp * (dense ? 0.875 : 1.5),
-              vertical: t.sp * (dense ? 0.4 : 1),
+      enabled: option.enabled,
+      child: Opacity(
+        opacity: option.enabled ? 1 : 0.5,
+        child: Material(
+          color: selected ? t.accentSoft : Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: radius,
+            side: BorderSide(
+              color: selected ? t.accent : t.border,
+              width: t.bw,
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (option.leading != null) ...[
-                  option.leading!,
-                  SizedBox(width: t.sp),
-                ],
-                Text(
-                  option.label,
-                  style: TextStyle(
-                    fontFamily: StormTokens.sansFamily,
-                    fontSize: dense ? t.labelSize * 1.09 : t.codeSize,
-                    fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
-                    color: selected ? t.accent : t.text,
+          ),
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: radius,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: t.sp * (dense ? 0.875 : 1.5),
+                vertical: t.sp * (dense ? 0.4 : 1),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (option.leading != null) ...[
+                    option.leading!,
+                    SizedBox(width: t.sp),
+                  ],
+                  Text(
+                    option.label,
+                    style: TextStyle(
+                      fontFamily: StormTokens.sansFamily,
+                      fontSize: dense ? t.labelSize * 1.09 : t.codeSize,
+                      fontWeight: selected ? FontWeight.w500 : FontWeight.w400,
+                      color: selected ? t.accent : t.text,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

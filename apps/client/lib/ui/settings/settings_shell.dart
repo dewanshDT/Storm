@@ -6,6 +6,8 @@ import 'package:go_router/go_router.dart';
 import '../../agent/agents_hosts_screen.dart';
 import '../../agent/claude_login_api.dart' show claudeLoginAttentionProvider;
 import '../../agent/claude_login_screen.dart';
+import '../../agent/credentials_api.dart' show credentialsAttentionProvider;
+import '../../agent/credentials_screen.dart';
 import '../../agent/integrations_screen.dart';
 import '../../agent/notifications_state.dart' show notificationsStateProvider;
 import '../../router.dart';
@@ -81,6 +83,7 @@ const kSettingsPages = [
   SettingsPageInfo('notifications', 'Notifications', storm: true),
   SettingsPageInfo('integrations', 'Integrations', storm: true),
   SettingsPageInfo('claude-login', 'Claude login', storm: true),
+  SettingsPageInfo('credentials', 'Credentials', storm: true),
   SettingsPageInfo('storage', 'Storage', storm: true),
   SettingsPageInfo('connection', 'Connection', storm: true),
   SettingsPageInfo('advanced', 'Advanced', storm: true),
@@ -99,6 +102,7 @@ Widget _pageFor(String id) => switch (id) {
   'ai' => const AiPage(),
   'integrations' => const IntegrationsScreen(),
   'claude-login' => const ClaudeLoginScreen(),
+  'credentials' => const CredentialsScreen(),
   'hosts' => const AgentsHostsScreen(),
   'notifications' => const NotificationsPage(),
   'storage' => const StoragePage(),
@@ -140,13 +144,14 @@ class _AttentionDot extends ConsumerWidget {
   final String page;
 
   static bool has(String page) =>
-      page == 'integrations' || page == 'claude-login';
+      page == 'integrations' || page == 'claude-login' || page == 'credentials';
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = context.tokens;
     final on = switch (page) {
       'integrations' => ref.watch(integrationsAttentionProvider),
+      'credentials' => ref.watch(credentialsAttentionProvider),
       _ => ref.watch(claudeLoginAttentionProvider),
     };
     if (!on) return const SizedBox();

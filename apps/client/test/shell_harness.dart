@@ -11,6 +11,8 @@ import 'package:storm/agent/agent_events.dart';
 import 'package:storm/agent/agent_state.dart';
 import 'package:storm/agent/claude_login_api.dart'
     show claudeLoginApiFactoryProvider;
+import 'package:storm/agent/credentials_api.dart'
+    show CredentialsApi, credentialsApiFactoryProvider;
 import 'package:storm/agent/integrations_api.dart';
 import 'package:storm/agent/integrations_screen.dart'
     show integrationsApiFactoryProvider, oauthSupportedProvider;
@@ -66,6 +68,7 @@ ProviderContainer shellContainer({
   Settings? settings,
   NavMemory nav = const NavMemory(),
   http.Client? integrationsClient,
+  http.Client? credentialsClient,
   http.Client? agentClient,
   Stream<TerminalEvent> Function(String sessionId, int offset, bool snapshot)?
   terminalStream,
@@ -162,6 +165,15 @@ ProviderContainer shellContainer({
               ),
       ),
       claudeLoginApiFactoryProvider.overrideWithValue(null),
+      credentialsApiFactoryProvider.overrideWithValue(
+        credentialsClient == null
+            ? null
+            : () => CredentialsApi(
+                baseUrl: 'http://test',
+                token: 't',
+                client: credentialsClient,
+              ),
+      ),
       // No suite exercises the feedback toggle through the shell yet — null
       // keeps it off the real connection, like `agentApiFactoryProvider`
       // above.
