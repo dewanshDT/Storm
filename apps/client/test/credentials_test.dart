@@ -12,6 +12,7 @@ import 'package:storm/agent/agent_api.dart';
 import 'package:storm/agent/agent_state.dart';
 import 'package:storm/agent/credentials_api.dart';
 import 'package:storm/agent/credentials_screen.dart';
+import 'package:storm/ui/controls.dart' show StormToggle;
 import 'package:storm/ui/theme.dart';
 import 'package:storm/ui/widgets.dart' show MaskedTextController;
 
@@ -179,6 +180,7 @@ void main() {
       expect(h.http!.attachType, 'bearer');
       expect(h.http!.methods, ['GET']);
       expect(h.http!.pathPrefixes, ['/v1/']);
+      expect(h.http!.substitution, isFalse);
       expect(list.sets.single.members.single.name, 'CF_TOKEN');
       expect(list.needsAttention, isFalse);
     });
@@ -263,6 +265,20 @@ void main() {
           'methods': ['GET'],
         },
       });
+    });
+
+    test('http substitution round-trips and defaults to false', () {
+      HttpBinding parse(Map<String, dynamic> extra) => HttpBinding.fromJson({
+        'base_urls': ['https://a.example'],
+        'attach': {'type': 'bearer'},
+        ...extra,
+      });
+      expect(parse({}).substitution, isFalse);
+      expect(parse({}).toJson().containsKey('substitution'), isFalse);
+      final on = parse({'substitution': true});
+      expect(on.substitution, isTrue);
+      expect(on.toJson()['substitution'], isTrue);
+      expect(HttpBinding.fromJson(on.toJson()).substitution, isTrue);
     });
 
     test('replace, update, delete and sets hit their routes', () async {
@@ -739,6 +755,56 @@ void main() {
           'path_prefixes': ['/client/v4/'],
         },
       });
+    });
+
+    testWidgets('HTTP substitution is off by default and sent when on', (
+      tester,
+    ) async {
+      final (client, seen) = server();
+      await pumpPage(tester, client);
+      await openAdd(tester);
+      await tapKey(tester, 'cred-kind-http');
+      await type(tester, 'cred-name', 'CF_API');
+      await type(tester, 'cred-urls', 'https://a.example');
+      await type(tester, 'cred-token', canary);
+      expect(
+        tester
+            .widget<StormToggle>(find.byKey(const Key('cred-substitution')))
+            .value,
+        isFalse,
+      );
+      expect(find.byKey(const Key('cred-substitution-risk')), findsNothing);
+      expect(
+        find.text('Allow {{cred:CF_API}} in request bodies'),
+        findsOneWidget,
+      );
+      await tapKey(tester, 'cred-substitution');
+      expect(find.byKey(const Key('cred-substitution-risk')), findsOneWidget);
+      await tapKey(tester, 'cred-save');
+      final post = seen.where((r) => r.method == 'POST').single;
+      expect((jsonDecode(post.body) as Map)['http']['substitution'], isTrue);
+    });
+
+    testWidgets('editing an HTTP API carries substitution in the PATCH', (
+      tester,
+    ) async {
+      final cred = view('cred_3', 'GH_API', 'http');
+      (cred['http'] as Map)['substitution'] = true;
+      final (client, seen) = server(credentials: [cred]);
+      await pumpPage(tester, client);
+      expect(find.textContaining('Bearer token'), findsOneWidget);
+      expect(find.textContaining('https://api.example.com'), findsOneWidget);
+      expect(find.textContaining('{{cred:GH_API}} allowed'), findsOneWidget);
+      await tapKey(tester, 'cred-edit-cred_3');
+      expect(
+        tester
+            .widget<StormToggle>(find.byKey(const Key('cred-substitution')))
+            .value,
+        isTrue,
+      );
+      await tapKey(tester, 'cred-save');
+      final patch = seen.where((r) => r.method == 'PATCH').single;
+      expect((jsonDecode(patch.body) as Map)['http']['substitution'], isTrue);
     });
 
     testWidgets('HTTP attach types: basic takes two fields, header a name', (

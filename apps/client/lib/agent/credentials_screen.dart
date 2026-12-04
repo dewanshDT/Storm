@@ -377,7 +377,17 @@ class _CredentialTile extends StatelessWidget {
     );
     final facts = [
       c.scope.summary(hostNames),
-      if (c.http != null) c.http!.baseUrls.join(', '),
+      if (c.http != null) ...[
+        c.http!.baseUrls.join(', '),
+        switch (c.http!.attachType) {
+          'bearer' => 'Bearer token',
+          'basic' => 'Basic auth',
+          'header' => 'Header ${c.http!.attachName ?? ''}'.trim(),
+          'query' => 'Query ${c.http!.attachName ?? ''}'.trim(),
+          final other => other,
+        },
+        if (c.http!.substitution) '{{cred:${c.name}}} allowed in requests',
+      ],
       if (c.ssh != null)
         '${c.ssh!.allowedHosts.length} allowed '
             '${c.ssh!.allowedHosts.length == 1 ? 'host' : 'hosts'}',
@@ -527,6 +537,7 @@ class _CredentialFormState extends State<_CredentialForm> {
   late final _methods = TextEditingController(
     text: (widget.existing?.http?.methods ?? const []).join(', '),
   );
+  late bool _substitution = widget.existing?.http?.substitution ?? false;
   late final _prefixes = TextEditingController(
     text: (widget.existing?.http?.pathPrefixes ?? const []).join('\n'),
   );
@@ -655,6 +666,7 @@ class _CredentialFormState extends State<_CredentialForm> {
         : null,
     methods: [for (final m in _words(_methods.text)) m.toUpperCase()],
     pathPrefixes: _lines(_prefixes.text),
+    substitution: _substitution,
   );
 
   GenerateSpec get _spec =>
@@ -1026,7 +1038,30 @@ class _CredentialFormState extends State<_CredentialForm> {
       hint: '/v1/',
       lines: 2,
     ),
+    SettingsRow(
+      key: const Key('cred-substitution-row'),
+      label: 'Allow {{cred:$_substitutionName}} in request bodies',
+      divider: false,
+      trailing: StormToggle(
+        key: const Key('cred-substitution'),
+        value: _substitution,
+        onChanged: _busy ? null : (v) => setState(() => _substitution = v),
+      ),
+    ),
+    if (_substitution)
+      Padding(
+        padding: EdgeInsets.only(top: context.tokens.sp * 0.75),
+        child: const InfoBox(
+          'An agent can put this credential\'s value into a request it sends '
+          'to this credential\'s own base URLs. Only turn this on for '
+          'services where that is safe.',
+          key: Key('cred-substitution-risk'),
+        ),
+      ),
   ];
+
+  String get _substitutionName =>
+      _name.text.isEmpty ? 'NAME' : _name.text.toUpperCase();
 }
 
 /// Create or edit a set of secret credentials.

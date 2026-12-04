@@ -97,6 +97,7 @@ class HttpBinding {
     this.attachName,
     this.methods = const [],
     this.pathPrefixes = const [],
+    this.substitution = false,
   });
 
   final List<String> baseUrls;
@@ -106,6 +107,10 @@ class HttpBinding {
   final String? attachName;
   final List<String> methods;
   final List<String> pathPrefixes;
+
+  /// Lets `{{cred:NAME}}` in a request stand for this credential, towards its
+  /// own base URLs only.
+  final bool substitution;
 
   factory HttpBinding.fromJson(Map<String, dynamic> j) {
     final attach = (j['attach'] as Map?) ?? const {};
@@ -118,6 +123,7 @@ class HttpBinding {
       pathPrefixes: [
         for (final p in rules['path_prefixes'] as List? ?? const []) '$p',
       ],
+      substitution: j['substitution'] == true,
     );
   }
 
@@ -132,6 +138,7 @@ class HttpBinding {
         if (methods.isNotEmpty) 'methods': methods,
         if (pathPrefixes.isNotEmpty) 'path_prefixes': pathPrefixes,
       },
+    if (substitution) 'substitution': true,
   };
 }
 

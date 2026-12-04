@@ -265,6 +265,9 @@ a fresh session with the same choices; **Dismiss** clears it from the list.
   [approve it](#deletes-wait-for-you).
 - It can use the [integrations](/docs/agents/integrations/) allowed on its
   host, and only their allowed tools. A shell session gets none.
+- It can use the [credentials](/docs/agents/credentials/) in scope for its
+  session. SSH and HTTP credentials are used without being handed over; a
+  secret is readable by the agent.
 - **Claude Code keeps its own MCP servers:** the ones in your
   `~/.claude.json`, its [plugins'](/docs/agents/plugins/), and a
   repository's `.mcp.json` (after Claude Code asks you) load beside your
