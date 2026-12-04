@@ -2372,6 +2372,8 @@ impl Host {
         child_of: Option<String>,
         (permission_mode, spawn, cwd, typed_input, terminal_brightness, credentials): StartExtras,
     ) {
+        #[cfg(not(unix))]
+        let _ = credentials;
         if !self.start_wanted(&id).await {
             tracing::warn!(session = %id, "Storm no longer wants this start: dropped");
             return;

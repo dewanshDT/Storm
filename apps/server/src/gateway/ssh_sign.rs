@@ -606,6 +606,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     mod openssh {
         use super::*;
         use std::io::{Read, Write};
