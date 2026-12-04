@@ -382,6 +382,14 @@ pub struct HttpBinding {
     pub attach: Attach,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Rules>,
+    /// Whether `{{cred:NAME}}` in a request to another of the session's
+    /// credentials' base URLs may be replaced with this value. Off unless
+    /// the owner turns it on: whatever an agent writes where the value
+    /// lands (an issue, a gist, a download client's settings) it can read
+    /// back from there, so an opted-in credential is readable by the agent
+    /// wherever the destination echoes what it was sent.
+    #[serde(default)]
+    pub substitution: bool,
 }
 
 impl HttpBinding {
@@ -389,10 +397,12 @@ impl HttpBinding {
     pub fn parse(v: &Value, allow_http: bool) -> Result<Self, Code> {
         let bad_binding = || bad("bad_binding");
         let map = v.as_object().ok_or_else(bad_binding)?;
-        if map
-            .keys()
-            .any(|k| !matches!(k.as_str(), "base_urls" | "attach" | "rules"))
-        {
+        if map.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "base_urls" | "attach" | "rules" | "substitution"
+            )
+        }) {
             return Err(bad_binding());
         }
         let urls = map
@@ -415,10 +425,16 @@ impl HttpBinding {
             None | Some(Value::Null) => None,
             Some(r) => parse_rules(r)?,
         };
+        let substitution = match map.get("substitution") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad_binding()),
+        };
         Ok(Self {
             base_urls: base_urls.into_iter().collect(),
             attach,
             rules,
+            substitution,
         })
     }
 }

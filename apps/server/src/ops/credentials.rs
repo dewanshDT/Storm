@@ -525,11 +525,36 @@ pub async fn list_for_agent(state: &Shared, actor: &Actor) -> ApiResult<AgentCre
     };
     let (found, sets) =
         session_in_scope(state, session_id, host_id, caps.as_ref()).map_err(super::internal)?;
+    let store = gateway_store(state);
+    let http_of = |name: &str| match store.user_credential_by_name(name) {
+        Ok(Some(row)) => match row.binding() {
+            Binding::Http(b) => Some(b),
+            _ => None,
+        },
+        _ => None,
+    };
     Ok(AgentCredentials {
         credentials: found
             .into_iter()
             .map(|c| AgentCredential {
-                usage: cred::use_hint(c.kind, &c.name, has(c.kind)),
+                usage: match (c.kind, has(c.kind).then(|| http_of(&c.name)).flatten()) {
+                    (Kind::Http, Some(b)) => {
+                        let first = b.base_urls.first().cloned().unwrap_or_default();
+                        let mut text = format!(
+                            "$STORM_CRED_{} is a base URL for {first}; send requests to it and Storm adds the credential. \
+                             What the upstream returns (a Set-Cookie, a token it issues) reaches you and is as good as the credential",
+                            c.name
+                        );
+                        if b.substitution {
+                            text.push_str(&format!(
+                                ". {{{{cred:{}}}}} in a header or body sent to its base URL is replaced with the credential (allowed only there): anything you write that the destination shows back, you can read",
+                                c.name
+                            ));
+                        }
+                        text
+                    }
+                    _ => cred::use_hint(c.kind, &c.name, has(c.kind)),
+                },
                 kind: c.kind.as_str(),
                 readable_by_agents: c.kind == Kind::Secret,
                 name: c.name,

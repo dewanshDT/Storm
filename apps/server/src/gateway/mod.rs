@@ -18,6 +18,7 @@
 pub mod connections;
 pub mod credentials;
 pub mod crypto;
+pub mod http_broker;
 pub mod oauth;
 pub mod provider;
 pub mod session;
@@ -65,6 +66,8 @@ pub struct Gateway {
     pub ssh_ledger: Mutex<ssh_sign::Ledger>,
     /// What a host's secret pulls remember per session (decision 165-4).
     pub secret_guard: crate::ops::secret_host::Guard,
+    /// The same for the HTTP broker (decision 165-6).
+    pub http_ledger: Mutex<http_broker::Ledger>,
 }
 
 /// An RFC 3339 instant `secs` from now, in the same format as
@@ -147,6 +150,7 @@ impl Gateway {
             credentials_unreadable: Mutex::new(credentials_unreadable),
             ssh_ledger: Mutex::new(ssh_sign::Ledger::default()),
             secret_guard: Default::default(),
+            http_ledger: Mutex::new(http_broker::Ledger::default()),
         })
     }
 

@@ -301,7 +301,10 @@ async fn read_output_and_the_ring_never_hold_a_delivered_value() {
 #[tokio::test]
 async fn the_host_advertises_the_secret_capability() {
     let (host, _hits, _events, _state) = secret_host().await;
-    assert_eq!(host.capabilities()["credentials"], json!(["ssh", "secret"]));
+    assert_eq!(
+        host.capabilities()["credentials"],
+        json!(["ssh", "secret", "http"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

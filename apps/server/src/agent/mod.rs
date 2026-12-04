@@ -104,10 +104,21 @@ pub const DEFAULT_PROVIDER: &str = "claude-code";
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
 /// What a `start` says the session may use (decision 165): kinds, never names.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct StartCredentials {
     pub ssh: bool,
+    /// The http credentials in scope, by name (decision 165-6); each gets a
+    /// base URL in the session's environment. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http: Vec<String>,
 }
+
+/// The names of a session's (id, then its host's) http credentials in scope
+/// (decision 165-6).
+pub type HttpScope = std::sync::Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
+
+/// Most names a `start` lists: each is an environment variable.
+pub const MAX_HTTP_NAMES: usize = 64;
 
 /// Whether a session (its id, then its host's) has an ssh credential in
 /// scope, by the same rule signing applies (decision 165-3).
@@ -116,6 +127,8 @@ pub type SshScope = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// A command to a host, sent down its link (freeze §11.5).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "type")]
+// One lives per message, briefly: boxing `Start` would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     #[serde(rename = "start")]
     Start {
@@ -1176,6 +1189,8 @@ pub struct AgentManager {
     /// The gateway's answer to "any ssh credential in scope here" (165-3);
     /// none until the server wires it, which means none.
     ssh_scope: Mutex<Option<SshScope>>,
+    /// The same for http credentials (165-6).
+    http_scope: Mutex<Option<HttpScope>>,
     config_path: PathBuf,
     config: Mutex<AgentConfig>,
     /// The signals taken from hosts (134-9, 144b).
@@ -1343,6 +1358,7 @@ impl AgentManager {
             new_workspaces: Mutex::new(HashMap::new()),
             diag_pending: Mutex::new(HashMap::new()),
             ssh_scope: Mutex::new(None),
+            http_scope: Mutex::new(None),
             config_path,
             config: Mutex::new(config),
             signals: Mutex::new(attention::GATED_SIGNALS),
@@ -2976,20 +2992,35 @@ impl AgentManager {
         *self.ssh_scope.lock().unwrap() = Some(scope);
     }
 
+    pub fn set_http_scope(&self, scope: HttpScope) {
+        *self.http_scope.lock().unwrap() = Some(scope);
+    }
+
     /// The `start`'s credentials field: set only for a host that says it can
-    /// serve ssh, when an ssh credential is in scope for the session. The
-    /// session's record must exist already.
+    /// serve a kind, when one is in scope for the session. The session's
+    /// record must exist already.
     pub(crate) fn start_credentials(
         &self,
         session_id: &str,
         host_id: &str,
         caps: &Capabilities,
     ) -> Option<StartCredentials> {
-        if !caps.credentials.iter().any(|k| k == "ssh") {
-            return None;
-        }
-        let scope = self.ssh_scope.lock().unwrap().clone()?;
-        scope(session_id, host_id).then_some(StartCredentials { ssh: true })
+        let has = |kind: &str| caps.credentials.iter().any(|k| k == kind);
+        let ssh = has("ssh")
+            && self
+                .ssh_scope
+                .lock()
+                .unwrap()
+                .clone()
+                .is_some_and(|scope| scope(session_id, host_id));
+        let mut http = if has("http") {
+            let scope = self.http_scope.lock().unwrap().clone();
+            scope.map_or_else(Vec::new, |scope| scope(session_id, host_id))
+        } else {
+            Vec::new()
+        };
+        http.truncate(MAX_HTTP_NAMES);
+        (ssh || !http.is_empty()).then_some(StartCredentials { ssh, http })
     }
 
     pub fn requested_credential(&self, session_id: &str) -> Option<&'static str> {

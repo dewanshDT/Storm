@@ -62,6 +62,10 @@ data-encoding = "2.11.1"
 sha2 = "0.11.0"
 ed25519-dalek = "3.0.0"
 futures-util = "0.3.34"
+# The per-session loopback HTTP broker (decision 165-6): hyper's server half, already in the tree under reqwest.
+http-body-util = "0.1.5"
+hyper = { version = "1.11", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 rand = "0.10.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
 rpassword = "7.5.4"

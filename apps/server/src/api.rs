@@ -427,6 +427,12 @@ pub fn router(state: Shared, mcp: crate::mcp::McpOptions) -> Router {
             "/v1/runtime/sessions/{id}/credentials/ssh/keys",
             get(runtime_ssh_keys),
         )
+        // Decision 165-6: a session's HTTP credentials. The body is the
+        // agent's request, streamed; the answer is the upstream's.
+        .route(
+            "/v1/runtime/sessions/{id}/credentials/http/{name}",
+            post(runtime_http_forward).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route(
             "/v1/runtime/sessions/{id}/credentials/ssh/sign",
             post(runtime_ssh_sign).layer(axum::extract::DefaultBodyLimit::max(
@@ -2793,6 +2799,23 @@ async fn runtime_provider_credential(
         .into_response())
 }
 
+async fn runtime_http_forward(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    Path((id, name)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
+    let (parts, body) = request.into_parts();
+    let inbound = crate::ops::http_broker::Inbound::parse(&parts.headers)?;
+    let mut response =
+        crate::ops::http_broker::forward(&state, &auth.host, &id, &name, inbound, body).await?;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
 async fn runtime_ssh_keys(
     State(state): State<Shared>,
     Extension(auth): Extension<HostAuth>,
@@ -5072,6 +5095,7 @@ pub(crate) mod tests {
             push_secrets,
         });
         crate::ops::ssh_agent::wire_scope(&state);
+        crate::ops::http_broker::wire_scope(&state);
         (
             router(state.clone(), crate::mcp::McpOptions { allowed_hosts }),
             identity,
@@ -25213,5 +25237,864 @@ pub(crate) mod tests {
     }
     mod secret_host_tests {
         include!("ops/secret_host_tests.rs");
+    }
+
+    // ---- Decision 165-6: the HTTP broker ----------------------------------
+
+    const HTTP_TOKEN: &str = "tok-canary-165-abcdef12";
+    const MARK: &str = "\u{2039}redacted:";
+
+    struct Echo {
+        base: String,
+        seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl Echo {
+        fn hits(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+
+        fn last(&self) -> serde_json::Value {
+            self.seen.lock().unwrap().last().cloned().unwrap()
+        }
+    }
+
+    async fn echo_upstream() -> Echo {
+        use axum::extract::Request;
+        let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let log = seen.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let log = log.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = axum::body::to_bytes(body, 8 << 20).await.unwrap();
+                let headers: serde_json::Map<String, serde_json::Value> = parts
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.to_string(), v.to_str().unwrap_or("").into()))
+                    .collect();
+                let captured = serde_json::json!({
+                    "method": parts.method.as_str(),
+                    "path": parts.uri.path(),
+                    "query": parts.uri.query(),
+                    "headers": headers,
+                    "body": String::from_utf8_lossy(&bytes),
+                });
+                log.lock().unwrap().push(captured.clone());
+                let auth = parts
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                match parts.uri.path() {
+                    "/redirect" => axum::http::Response::builder()
+                        .status(302)
+                        .header("location", format!("/echo?key={auth}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                    "/hdr" => axum::http::Response::builder()
+                        .header("x-echo-auth", auth)
+                        .body(axum::body::Body::from("ok"))
+                        .unwrap(),
+                    "/gz" => axum::http::Response::builder()
+                        .header("content-encoding", "gzip")
+                        .body(axum::body::Body::from(auth))
+                        .unwrap(),
+                    "/bin" => axum::http::Response::builder()
+                        .header("content-type", "application/octet-stream")
+                        .body(axum::body::Body::from(auth))
+                        .unwrap(),
+                    _ => axum::http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(captured.to_string()))
+                        .unwrap(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Echo { base, seen }
+    }
+
+    struct Forwarded {
+        status: StatusCode,
+        upstream_status: Option<u16>,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Forwarded {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.body).to_string()
+        }
+
+        fn error(&self) -> String {
+            serde_json::from_slice::<serde_json::Value>(&self.body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_default()
+        }
+
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    struct HttpFixture {
+        f: SyncFixture,
+        session: String,
+        echo: Echo,
+        start: serde_json::Value,
+    }
+
+    fn http_caps(extra: serde_json::Value) -> serde_json::Value {
+        let mut caps = sync_caps(false);
+        caps["credentials"] = serde_json::json!(["http"]);
+        if let Some(extra) = extra.as_object() {
+            for (k, v) in extra {
+                caps[k] = v.clone();
+            }
+        }
+        caps
+    }
+
+    fn http_cred(name: &str, base: &str, attach: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"name": name, "kind": "http", "scope": {"kind": "global"},
+            "value": HTTP_TOKEN, "http": {"base_urls": [base], "attach": attach}})
+    }
+
+    async fn http_fixture(dir: &FsPath, caps: Option<serde_json::Value>) -> HttpFixture {
+        let mut f = sync_fixture(dir, false).await;
+        f.state.gateway.set_allow_http_upstreams(false);
+        if let Some(caps) = &caps {
+            f.state
+                .agent
+                .hello(&f.host, serde_json::from_value(caps.clone()).unwrap())
+                .unwrap();
+        }
+        let echo = echo_upstream().await;
+        let (status, created) = cred_create(
+            &f.app,
+            &f.owner_bearer,
+            http_cred("GH", &echo.base, serde_json::json!({"type": "bearer"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let launched = f.launch("claude-code").await;
+        let session = launched["id"].as_str().unwrap().to_string();
+        let start = f.start();
+        f.report(&session, "running").await;
+        HttpFixture {
+            f,
+            session,
+            echo,
+            start,
+        }
+    }
+
+    async fn http_fixture_on(dir: &FsPath) -> HttpFixture {
+        http_fixture(dir, Some(http_caps(serde_json::json!({})))).await
+    }
+
+    impl HttpFixture {
+        async fn create(&self, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            cred_create(&self.f.app, &self.f.owner_bearer, body).await
+        }
+
+        async fn fwd_in(
+            &self,
+            session: &str,
+            name: &str,
+            method: &str,
+            target: &str,
+            headers: &[(&str, &str)],
+            body: &[u8],
+        ) -> Forwarded {
+            let mut request = axum::http::Request::post(format!(
+                "/v1/runtime/sessions/{session}/credentials/http/{name}"
+            ))
+            .header("x-storm-identity", "verified")
+            .header("authorization", &self.f.host_bearer)
+            .header("x-storm-method", method)
+            .header("x-storm-target", target);
+            for (n, v) in headers {
+                request = request.header(format!("x-storm-h-{n}"), *v);
+            }
+            let response = self
+                .f
+                .app
+                .clone()
+                .oneshot(request.body(axum::body::Body::from(body.to_vec())).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let upstream_status = response
+                .headers()
+                .get("x-storm-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok());
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(n, v)| {
+                    Some((
+                        n.as_str().strip_prefix("x-storm-h-")?.to_string(),
+                        String::from_utf8_lossy(v.as_bytes()).to_string(),
+                    ))
+                })
+                .collect();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 24)
+                .await
+                .unwrap()
+                .to_vec();
+            Forwarded {
+                status,
+                upstream_status,
+                headers,
+                body,
+            }
+        }
+
+        async fn fwd(&self, name: &str, target: &str, headers: &[(&str, &str)]) -> Forwarded {
+            self.fwd_in(&self.session, name, "GET", target, headers, b"")
+                .await
+        }
+
+        async fn events(&self) -> Vec<(String, String)> {
+            security_events(&self.f.state).await
+        }
+    }
+
+    fn echoed(f: &Forwarded) -> serde_json::Value {
+        serde_json::from_slice(&f.body).unwrap_or_else(|_| panic!("not json: {}", f.text()))
+    }
+
+    #[tokio::test]
+    async fn a_start_names_http_credentials_only_for_a_host_that_can_serve_them() {
+        let dir = tempdir::TempDir::new("storm-http-start").unwrap();
+        let on = http_fixture_on(dir.path()).await;
+        assert_eq!(
+            on.start["credentials"],
+            serde_json::json!({"ssh": false, "http": ["GH"]})
+        );
+
+        let dir = tempdir::TempDir::new("storm-http-old").unwrap();
+        let old = http_fixture(dir.path(), None).await;
+        assert!(old.start.get("credentials").is_none(), "{}", old.start);
+
+        let dir = tempdir::TempDir::new("storm-http-none").unwrap();
+        let mut f = sync_fixture(dir.path(), false).await;
+        f.state
+            .agent
+            .hello(
+                &f.host,
+                serde_json::from_value(http_caps(serde_json::json!({}))).unwrap(),
+            )
+            .unwrap();
+        cred_create(
+            &f.app,
+            &f.owner_bearer,
+            cred_secret("ONLY_SECRET", serde_json::json!({"kind": "global"})),
+        )
+        .await;
+        f.launch("claude-code").await;
+        assert!(f.start().get("credentials").is_none());
+    }
+
+    async fn http_ws_fixture(dir: &FsPath, record_verified: bool) -> HttpFixture {
+        let mut extra = serde_json::json!({"workspace_paths": {"storm": "/work/storm"}});
+        if record_verified {
+            extra["identity"] =
+                serde_json::json!({"state": "verified", "mechanism": "x", "reason": null});
+        }
+        let mut f = sync_fixture(dir, false).await;
+        f.state
+            .agent
+            .hello(&f.host, serde_json::from_value(http_caps(extra)).unwrap())
+            .unwrap();
+        let echo = echo_upstream().await;
+        let mut body = http_cred("WS", &echo.base, serde_json::json!({"type": "bearer"}));
+        body["scope"] = serde_json::json!({"kind": "workspaces", "workspaces": ["/work/storm"]});
+        let (status, created) = cred_create(&f.app, &f.owner_bearer, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let launched = f.launch("claude-code").await;
+        let start = f.start();
+        let session = launched["id"].as_str().unwrap().to_string();
+        f.report(&session, "running").await;
+        HttpFixture {
+            f,
+            session,
+            echo,
+            start,
+        }
+    }
+
+    async fn ws_forward(x: &HttpFixture, header: Option<&str>) -> (StatusCode, serde_json::Value) {
+        let mut r = axum::http::Request::post(format!(
+            "/v1/runtime/sessions/{}/credentials/http/WS",
+            x.session
+        ))
+        .header("authorization", &x.f.host_bearer)
+        .header("x-storm-method", "GET")
+        .header("x-storm-target", "/echo");
+        if let Some(h) = header {
+            r = r.header("x-storm-identity", h);
+        }
+        let response =
+            x.f.app
+                .clone()
+                .oneshot(r.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+        let forwarded = response.headers().get("x-storm-status").is_some();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = if forwarded {
+            serde_json::json!({"forwarded": true})
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_default()
+        };
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn a_workspace_credential_needs_both_the_host_and_the_server_to_know_who_connects() {
+        let dir = tempdir::TempDir::new("storm-http-identity").unwrap();
+        let unverified = http_ws_fixture(dir.path(), false).await;
+        assert!(
+            unverified.start.get("credentials").is_none(),
+            "{}",
+            unverified.start
+        );
+        for header in [None, Some("unverified"), Some("VERIFIED"), Some("verified")] {
+            let (status, body) = ws_forward(&unverified, header).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{header:?} {body}");
+            assert_eq!(body["error"], "identity_unverified", "{header:?}");
+        }
+        assert_eq!(unverified.echo.hits(), 0);
+
+        let dir = tempdir::TempDir::new("storm-http-identity-ok").unwrap();
+        let verified = http_ws_fixture(dir.path(), true).await;
+        assert_eq!(
+            verified.start["credentials"],
+            serde_json::json!({"ssh": false, "http": ["WS"]})
+        );
+        for header in [None, Some("unverified")] {
+            let (status, body) = ws_forward(&verified, header).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{header:?} {body}");
+            assert_eq!(body["error"], "identity_unverified");
+        }
+        assert_eq!(verified.echo.hits(), 0);
+        let (status, body) = ws_forward(&verified, Some("verified")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(verified.echo.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_bearer_replaces_the_agents_and_the_answer_never_repeats_it() {
+        let dir = tempdir::TempDir::new("storm-http-bearer").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let a = x
+            .fwd(
+                "GH",
+                "/echo?x=1",
+                &[
+                    ("authorization", "Bearer agent-own"),
+                    ("proxy-authorization", "Basic eDp5"),
+                    ("x-keep", "kept"),
+                    ("host", "evil.example"),
+                    ("connection", "close"),
+                    ("accept-encoding", "gzip"),
+                ],
+            )
+            .await;
+        assert_eq!(a.status, StatusCode::OK);
+        assert_eq!(a.upstream_status, Some(200));
+        let seen = x.echo.last();
+        assert_eq!(
+            seen["headers"]["authorization"],
+            format!("Bearer {HTTP_TOKEN}")
+        );
+        assert_eq!(seen["headers"]["x-keep"], "kept");
+        assert_ne!(seen["headers"]["host"], "evil.example");
+        assert_eq!(seen["headers"]["accept-encoding"], "identity");
+        assert!(seen["headers"].get("proxy-authorization").is_none());
+        assert_eq!(seen["path"], "/echo");
+        assert_eq!(seen["query"], "x=1");
+        let headers = seen["headers"].as_object().unwrap();
+        assert!(
+            headers.keys().all(|k| !k.starts_with("x-storm-")),
+            "{headers:?}"
+        );
+        let text = a.text();
+        assert!(text.contains(&format!("{MARK}GH\u{203a}")), "{text}");
+        assert_no_canary("the forwarded answer", &text);
+
+        let h = x.fwd("GH", "/hdr", &[]).await;
+        assert!(h.header("x-echo-auth").unwrap().contains("redacted:GH"));
+        assert_no_canary("a response header", &format!("{:?}", h.headers));
+
+        let posted = x
+            .fwd_in(
+                &x.session,
+                "GH",
+                "POST",
+                "/echo",
+                &[("content-type", "text/plain")],
+                format!("hello {HTTP_TOKEN} there").as_bytes(),
+            )
+            .await;
+        let echoed_body = echoed(&posted);
+        assert!(!posted.text().contains(HTTP_TOKEN));
+        assert!(
+            echoed_body["body"]
+                .as_str()
+                .unwrap()
+                .contains("redacted:GH")
+        );
+        assert_eq!(x.echo.last()["body"], format!("hello {HTTP_TOKEN} there"));
+
+        let bin = x.fwd("GH", "/bin", &[]).await;
+        assert!(bin.text().contains("redacted:GH"), "{}", bin.text());
+        assert!(!bin.text().contains(HTTP_TOKEN));
+        let gz = x.fwd("GH", "/gz", &[]).await;
+        assert_eq!(gz.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(gz.error(), "encoded_response");
+    }
+
+    #[tokio::test]
+    async fn every_attach_type_overwrites_what_the_agent_sent() {
+        let dir = tempdir::TempDir::new("storm-http-attach").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let base = &x.echo.base;
+        let (s, b) = x
+            .create(serde_json::json!({"name": "BASIC", "kind": "http",
+                "scope": {"kind": "global"},
+                "value": {"username": "alice-user", "password": "pw-canary-1xyz"},
+                "http": {"base_urls": [base], "attach": {"type": "basic"}}}))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let (s, b) = x
+            .create(http_cred(
+                "HDR",
+                base,
+                serde_json::json!({"type": "header", "name": "X-Api-Key"}),
+            ))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        let (s, b) = x
+            .create(http_cred(
+                "QRY",
+                base,
+                serde_json::json!({"type": "query", "name": "key"}),
+            ))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+
+        let a = x
+            .fwd("BASIC", "/echo", &[("authorization", "Bearer agent")])
+            .await;
+        let pair = data_encoding::BASE64.encode(b"alice-user:pw-canary-1xyz");
+        assert_eq!(
+            x.echo.last()["headers"]["authorization"],
+            format!("Basic {pair}")
+        );
+        assert!(!a.text().contains(&pair), "{}", a.text());
+        assert_no_canary("a basic answer", &a.text());
+
+        let a = x
+            .fwd(
+                "HDR",
+                "/echo",
+                &[("x-api-key", "agent"), ("authorization", "Bearer keep")],
+            )
+            .await;
+        let seen = x.echo.last();
+        assert_eq!(seen["headers"]["x-api-key"], HTTP_TOKEN);
+        assert_eq!(seen["headers"]["authorization"], "Bearer keep");
+        assert_no_canary("a header answer", &a.text());
+
+        let a = x.fwd("QRY", "/echo?key=agent&other=1", &[]).await;
+        let seen = x.echo.last();
+        assert_eq!(seen["query"], format!("other=1&key={HTTP_TOKEN}"));
+        assert_no_canary("a query answer", &a.text());
+        let r = x.fwd("QRY", "/redirect", &[]).await;
+        assert_eq!(r.upstream_status, Some(302));
+        assert_no_canary("a redirect", &format!("{:?}", r.headers));
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_passed_on_and_never_followed() {
+        let dir = tempdir::TempDir::new("storm-http-redirect").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let r = x.fwd("GH", "/redirect", &[]).await;
+        assert_eq!(r.upstream_status, Some(302));
+        assert!(r.header("location").unwrap().starts_with("/echo?key="));
+        assert_no_canary("the location", r.header("location").unwrap());
+        assert_eq!(x.echo.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn rules_decide_by_method_and_path_and_a_refusal_is_audited_once_a_minute() {
+        let dir = tempdir::TempDir::new("storm-http-rules").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let mut body = http_cred("RO", &x.echo.base, serde_json::json!({"type": "bearer"}));
+        body["http"]["rules"] =
+            serde_json::json!({"methods": ["GET"], "path_prefixes": ["/v1/repos"]});
+        let (s, b) = x.create(body).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        assert_eq!(
+            x.fwd("RO", "/v1/repos/a", &[]).await.upstream_status,
+            Some(200)
+        );
+        for (method, target) in [
+            ("POST", "/v1/repos/a"),
+            ("GET", "/v1/reposx"),
+            ("GET", "/admin"),
+        ] {
+            let r = x.fwd_in(&x.session, "RO", method, target, &[], b"").await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {target}");
+            assert_eq!(r.error(), "rule_denied");
+        }
+        assert_eq!(x.echo.hits(), 1);
+        let refusals = x
+            .events()
+            .await
+            .into_iter()
+            .filter(|(k, d)| k == "credential_refused" && d.contains("rule_denied"))
+            .count();
+        assert_eq!(refusals, 1);
+        let used = x
+            .events()
+            .await
+            .into_iter()
+            .filter(|(k, _)| k == "credential_used")
+            .count();
+        assert_eq!(used, 1);
+    }
+
+    #[tokio::test]
+    async fn a_target_cannot_leave_the_base_url() {
+        let dir = tempdir::TempDir::new("storm-http-escape").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        for target in [
+            "/../x",
+            "/a/../../x",
+            "/%2e%2e/x",
+            "/a/%2E%2e/x",
+            "/..;/x",
+            "/a%2fb",
+            "/a%5Cb",
+            "/%252e%252e/x",
+            "//evil.example/x",
+            "/u@evil.example/x",
+            "http://evil.example/x",
+            "x",
+            "/a#b",
+            "/a b",
+        ] {
+            let r = x.fwd("GH", target, &[]).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{target}: {}", r.text());
+            assert_eq!(r.error(), "bad_path", "{target}");
+        }
+        assert_eq!(x.echo.hits(), 0);
+        let ok = x.fwd("GH", "/a/./b", &[]).await;
+        assert_eq!(ok.error(), "bad_path");
+        assert_eq!(x.fwd("GH", "/a/b/", &[]).await.upstream_status, Some(200));
+        assert_eq!(x.echo.last()["path"], "/a/b/");
+        assert_eq!(
+            x.fwd_in(&x.session, "GH", "TRACE", "/x", &[], b"")
+                .await
+                .error(),
+            "bad_method"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_not_a_name_reaches_nothing() {
+        let dir = tempdir::TempDir::new("storm-http-name").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        for name in ["gh", "G.H", "%2e%2e", "GH%2f", "..", "G-H"] {
+            let r = x.fwd(name, "/echo", &[]).await;
+            assert!(
+                r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::NOT_FOUND,
+                "{name}: {}",
+                r.status
+            );
+        }
+        let r = x.fwd("NOPE", "/echo", &[]).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(x.echo.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_is_not_running_or_not_the_hosts_gets_nothing() {
+        let dir = tempdir::TempDir::new("storm-http-session").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let r = x.fwd_in("ags_nope", "GH", "GET", "/echo", &[], b"").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        x.f.report(&x.session, "stopped").await;
+        let r = x.fwd("GH", "/echo", &[]).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+        assert_eq!(x.echo.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn another_credential_is_substituted_only_into_its_own_origin() {
+        let dir = tempdir::TempDir::new("storm-http-subst").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let other_server = echo_upstream().await;
+        let mut other = http_cred("OTHER", &x.echo.base, serde_json::json!({"type": "bearer"}));
+        other["value"] = "other-canary-tok-998877".into();
+        other["http"]["substitution"] = true.into();
+        assert_eq!(x.create(other).await.0, StatusCode::CREATED);
+        let mut elsewhere = http_cred(
+            "ELSEWHERE",
+            &other_server.base,
+            serde_json::json!({"type": "bearer"}),
+        );
+        elsewhere["value"] = "elsewhere-canary-tok-5544".into();
+        elsewhere["http"]["substitution"] = true.into();
+        assert_eq!(x.create(elsewhere).await.0, StatusCode::CREATED);
+        let mut hidden = http_cred(
+            "HIDDEN",
+            &x.echo.base,
+            serde_json::json!({"type": "bearer"}),
+        );
+        hidden["scope"] = serde_json::json!({"kind": "workspaces", "workspaces": ["/nowhere"]});
+        hidden["http"]["substitution"] = true.into();
+        assert_eq!(x.create(hidden).await.0, StatusCode::CREATED);
+        let mut not_opted = http_cred(
+            "NOT_OPTED",
+            &x.echo.base,
+            serde_json::json!({"type": "bearer"}),
+        );
+        not_opted["value"] = "not-opted-canary-1122".into();
+        assert_eq!(x.create(not_opted).await.0, StatusCode::CREATED);
+        let mut narrow = http_cred(
+            "NARROW",
+            &format!("{}/v9", x.echo.base),
+            serde_json::json!({"type": "bearer"}),
+        );
+        narrow["value"] = "narrow-canary-tok-3344".into();
+        narrow["http"]["substitution"] = true.into();
+        narrow["http"]["rules"] = serde_json::json!({"methods": ["GET"], "path_prefixes": ["/ok"]});
+        let (status, view) = x.create(narrow).await;
+        assert_eq!(status, StatusCode::CREATED, "{view}");
+        assert_eq!(view["http"]["substitution"], true);
+        assert_eq!(
+            x.create(cred_secret(
+                "A_SECRET",
+                serde_json::json!({"kind": "global"})
+            ))
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+
+        let a = x
+            .fwd("GH", "/echo", &[("x-other", "t={{cred:OTHER}}")])
+            .await;
+        assert_eq!(a.upstream_status, Some(200), "{}", a.text());
+        assert_eq!(
+            x.echo.last()["headers"]["x-other"],
+            "t=other-canary-tok-998877"
+        );
+        assert!(!a.text().contains("other-canary"), "{}", a.text());
+        assert!(a.text().contains("redacted:OTHER"));
+
+        let json = x
+            .fwd_in(
+                &x.session,
+                "GH",
+                "POST",
+                "/echo",
+                &[("content-type", "application/json")],
+                br#"{"token":"{{cred:OTHER}}","n":1}"#,
+            )
+            .await;
+        assert_eq!(json.upstream_status, Some(200));
+        assert_eq!(
+            x.echo.last()["body"],
+            r#"{"token":"other-canary-tok-998877","n":1}"#
+        );
+        assert!(!json.text().contains("other-canary"));
+
+        let hits = x.echo.hits();
+        for name in [
+            "ELSEWHERE",
+            "HIDDEN",
+            "A_SECRET",
+            "MISSING",
+            "GH",
+            "NOT_OPTED",
+        ] {
+            let r = x
+                .fwd(
+                    "GH",
+                    "/echo",
+                    &[("x-other", &format!("{{{{cred:{name}}}}}"))],
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{name}: {}", r.text());
+            assert_eq!(r.error(), "substitution_denied", "{name}");
+            let r = x
+                .fwd_in(
+                    &x.session,
+                    "GH",
+                    "POST",
+                    "/echo",
+                    &[("content-type", "text/plain")],
+                    format!("a {{{{cred:{name}}}}}").as_bytes(),
+                )
+                .await;
+            assert_eq!(r.error(), "substitution_denied", "{name} in a body");
+        }
+        assert_eq!(x.echo.hits(), hits);
+        assert_eq!(other_server.hits(), 0);
+
+        let narrow_ok = x
+            .fwd("GH", "/v9/ok/x", &[("x-other", "{{cred:NARROW}}")])
+            .await;
+        assert_eq!(narrow_ok.upstream_status, Some(200), "{}", narrow_ok.text());
+        assert_eq!(
+            x.echo.last()["headers"]["x-other"],
+            "narrow-canary-tok-3344"
+        );
+        let narrow_post = x
+            .fwd_in(
+                &x.session,
+                "GH",
+                "POST",
+                "/v9/ok/x",
+                &[("x-other", "{{cred:NARROW}}")],
+                b"",
+            )
+            .await;
+        assert_eq!(narrow_post.error(), "substitution_denied");
+        let narrow_path = x
+            .fwd("GH", "/v9/no", &[("x-other", "{{cred:NARROW}}")])
+            .await;
+        assert_eq!(narrow_path.error(), "substitution_denied");
+        let used: Vec<String> = x
+            .events()
+            .await
+            .into_iter()
+            .filter(|(k, d)| k == "credential_used" && d.contains("\"via\":\"GH\""))
+            .map(|(_, d)| d)
+            .collect();
+        assert!(used.iter().any(|d| d.contains("\"OTHER\"")), "{used:?}");
+        assert!(used.iter().any(|d| d.contains("\"NARROW\"")), "{used:?}");
+        assert!(used.iter().all(|d| !d.contains("canary")), "{used:?}");
+
+        let literal = x
+            .fwd("GH", "/echo", &[("x-other", "{{cred:lower}} {{cred:OTHER")])
+            .await;
+        assert_eq!(
+            x.echo.last()["headers"]["x-other"],
+            "{{cred:lower}} {{cred:OTHER"
+        );
+        assert_eq!(literal.upstream_status, Some(200));
+    }
+
+    #[tokio::test]
+    async fn http_to_a_name_is_refused_when_it_is_not_on_the_local_network() {
+        let dir = tempdir::TempDir::new("storm-http-lan").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        x.f.state.gateway.set_allow_http_upstreams(true);
+        let (s, b) = x
+            .create(http_cred(
+                "PUBLIC",
+                "http://example.com",
+                serde_json::json!({"type": "bearer"}),
+            ))
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        x.f.state.gateway.set_allow_http_upstreams(false);
+        let r = x.fwd("PUBLIC", "/echo", &[]).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        assert_eq!(r.error(), "bad_url");
+    }
+
+    #[tokio::test]
+    async fn a_credential_is_rate_limited_per_session() {
+        let dir = tempdir::TempDir::new("storm-http-rate").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let id = crate::ops::gateway_store(&x.f.state)
+            .user_credential_by_name("GH")
+            .unwrap()
+            .unwrap()
+            .id;
+        {
+            let mut ledger = x.f.state.gateway.http_ledger.lock().unwrap();
+            for _ in 0..crate::gateway::http_broker::REQUESTS_PER_MINUTE {
+                assert!(ledger.request_allowed(
+                    &x.session,
+                    &id,
+                    crate::gateway::http_broker::REQUESTS_PER_MINUTE
+                ));
+            }
+        }
+        let r = x.fwd("GH", "/echo", &[]).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.error(), "rate_limited");
+        assert_eq!(x.echo.hits(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_value_reaches_an_event_an_error_or_a_listing() {
+        let dir = tempdir::TempDir::new("storm-http-canary").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let mut seen = Vec::new();
+        seen.push(x.fwd("GH", "/echo", &[]).await.text());
+        seen.push(x.fwd("GH", "/../x", &[]).await.text());
+        seen.push(x.fwd("NOPE", "/echo", &[]).await.text());
+        seen.push(
+            x.fwd("GH", "/echo", &[("x-o", "{{cred:NOPE}}")])
+                .await
+                .text(),
+        );
+        for (kind, detail) in x.events().await {
+            assert_no_canary(&kind, &detail);
+        }
+        for text in &seen {
+            assert!(!text.contains(HTTP_TOKEN), "{text}");
+        }
+        let (_, listing) = send(&x.f.app, get_with_auth(CREDS, &x.f.owner_bearer)).await;
+        assert_no_canary("the listing", &listing.to_string());
+    }
+
+    #[tokio::test]
+    async fn the_agents_listing_says_where_to_send_requests() {
+        let dir = tempdir::TempDir::new("storm-http-list").unwrap();
+        let x = http_fixture_on(dir.path()).await;
+        let listed = crate::ops::credentials::list_for_agent(
+            &x.f.state,
+            &Actor::Agent {
+                session_id: x.session.clone(),
+                host_id: x.f.host.clone(),
+                user_id: x.f.owner.clone(),
+                write_vault: None,
+            },
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(
+            listed.credentials[0].usage,
+            format!(
+                "$STORM_CRED_GH is a base URL for {}; send requests to it and Storm adds the credential. What the upstream returns (a Set-Cookie, a token it issues) reaches you and is as good as the credential",
+                x.echo.base
+            )
+        );
     }
 }
