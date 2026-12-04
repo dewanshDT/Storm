@@ -950,6 +950,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_pipe_gets_the_value_without_a_newline() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
