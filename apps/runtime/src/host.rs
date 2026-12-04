@@ -1874,6 +1874,7 @@ impl Host {
     /// A post that says whether this host can prove who connects to a
     /// session's socket (the server serves workspace-scoped credentials only
     /// then).
+    #[cfg(unix)]
     async fn post_with_identity(
         &self,
         path: &str,

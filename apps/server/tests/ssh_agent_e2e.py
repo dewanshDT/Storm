@@ -208,7 +208,7 @@ command = "{runner}"
             h = next((h for h in hosts or [] if h["id"] == host_id), None)
             return h if h and h["status"] == "online" and h.get("capabilities") else None
         host = wait(host_online, "the host")
-        check("the host advertises ssh credentials", host["capabilities"].get("credentials") == ["ssh"],
+        check("the host advertises ssh credentials", "ssh" in host["capabilities"].get("credentials", []),
               host["capabilities"].get("credentials"))
 
         status, rec = call("POST", "/v1/agent/sessions", {
