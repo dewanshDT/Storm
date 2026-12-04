@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -14,7 +15,7 @@ import 'package:storm/agent/credentials_api.dart';
 import 'package:storm/agent/credentials_screen.dart';
 import 'package:storm/ui/controls.dart' show StormToggle;
 import 'package:storm/ui/theme.dart';
-import 'package:storm/ui/widgets.dart' show MaskedTextController;
+import 'package:storm/ui/widgets.dart' show MaskedTextController, StormInput;
 
 /// Credential manager, client side (decision 165-2). The server is mocked to
 /// the contract's REST shapes.
@@ -334,6 +335,9 @@ void main() {
         'unknown_host',
         'bad_binding',
         'bad_url',
+        'bad_env',
+        'bad_description',
+        'bad_request_body',
         'prod_not_available',
         'not_found',
         'owner_only',
@@ -354,6 +358,15 @@ void main() {
         kProdNotAvailable,
       );
       expect(describeCredentialError(null, 403), contains('owner'));
+      expect(
+        describeCredentialError('bad_key', 422, detail: 'only ed25519.'),
+        endsWith(' only ed25519.'),
+      );
+      expect(
+        describeCredentialError('bad_name', 422, forSet: true),
+        contains('lowercase'),
+      );
+      expect(describeCredentialError('bad_name', 422), contains('capital'));
       expect(describeCredentialError(null, 404), contains('Update Storm'));
     });
 
@@ -554,7 +567,11 @@ void main() {
       await type(tester, 'cred-name', 'my_token');
       await type(tester, 'cred-description', 'for tests');
       final value = tester.widget<TextField>(input('cred-value'));
-      expect(value.obscureText, isTrue);
+      expect(value.controller, isA<MaskedTextController>());
+      expect(value.maxLines, greaterThan(1));
+      expect(value.enableSuggestions, isFalse);
+      expect(value.enableIMEPersonalizedLearning, isFalse);
+      expect(value.contextMenuBuilder, StormInput.withoutCopyOrCut);
       await type(tester, 'cred-value', canary);
       await tapKey(tester, 'cred-env-staging');
       await tapKey(tester, 'cred-save');
@@ -785,27 +802,35 @@ void main() {
       expect((jsonDecode(post.body) as Map)['http']['substitution'], isTrue);
     });
 
-    testWidgets('editing an HTTP API carries substitution in the PATCH', (
-      tester,
-    ) async {
-      final cred = view('cred_3', 'GH_API', 'http');
-      (cred['http'] as Map)['substitution'] = true;
-      final (client, seen) = server(credentials: [cred]);
-      await pumpPage(tester, client);
-      expect(find.textContaining('Bearer token'), findsOneWidget);
-      expect(find.textContaining('https://api.example.com'), findsOneWidget);
-      expect(find.textContaining('{{cred:GH_API}} allowed'), findsOneWidget);
-      await tapKey(tester, 'cred-edit-cred_3');
-      expect(
-        tester
-            .widget<StormToggle>(find.byKey(const Key('cred-substitution')))
-            .value,
-        isTrue,
-      );
-      await tapKey(tester, 'cred-save');
-      final patch = seen.where((r) => r.method == 'PATCH').single;
-      expect((jsonDecode(patch.body) as Map)['http']['substitution'], isTrue);
-    });
+    testWidgets(
+      'editing an HTTP API sends the binding when substitution changes',
+      (tester) async {
+        final cred = view('cred_3', 'GH_API', 'http');
+        (cred['http'] as Map)['substitution'] = true;
+        final (client, seen) = server(credentials: [cred]);
+        await pumpPage(tester, client);
+        expect(find.textContaining('Bearer token'), findsOneWidget);
+        expect(find.textContaining('https://api.example.com'), findsOneWidget);
+        expect(find.textContaining('{{cred:GH_API}} allowed'), findsOneWidget);
+        await tapKey(tester, 'cred-edit-cred_3');
+        expect(
+          tester
+              .widget<StormToggle>(find.byKey(const Key('cred-substitution')))
+              .value,
+          isTrue,
+        );
+        await tapKey(tester, 'cred-substitution');
+        await tapKey(tester, 'cred-save');
+        final patch = seen.where((r) => r.method == 'PATCH').single;
+        expect((jsonDecode(patch.body) as Map).keys, ['http']);
+        expect(
+          ((jsonDecode(patch.body) as Map)['http'] as Map).containsKey(
+            'substitution',
+          ),
+          isFalse,
+        );
+      },
+    );
 
     testWidgets('HTTP attach types: basic takes two fields, header a name', (
       tester,
@@ -858,10 +883,95 @@ void main() {
       expect(b['description'], 'my lab');
       expect(b['env'], isNull);
       expect(b.containsKey('env'), isTrue);
-      expect(b['ssh'], {
-        'allowed_hosts': ['git.example.com ssh-ed25519 AAAA'],
+      expect(b.keys.toSet(), {'description', 'env'});
+    });
+
+    testWidgets('an edit with no change sends nothing', (tester) async {
+      final (client, seen) = server();
+      await pumpPage(tester, client);
+      await tapKey(tester, 'cred-edit-cred_2');
+      await tapKey(tester, 'cred-save');
+      expect(seen.where((r) => r.method == 'PATCH'), isEmpty);
+      expect(find.byKey(const Key('cred-save')), findsNothing);
+    });
+
+    testWidgets('a description-only edit sends only the description', (
+      tester,
+    ) async {
+      final (client, seen) = server();
+      await pumpPage(tester, client);
+      await tapKey(tester, 'cred-edit-cred_3');
+      await type(tester, 'cred-description', 'github');
+      await tapKey(tester, 'cred-save');
+      final patch = seen.where((r) => r.method == 'PATCH').single;
+      expect(jsonDecode(patch.body), {'description': 'github'});
+    });
+
+    testWidgets('a multiline secret keeps its newlines', (tester) async {
+      final (client, seen) = server();
+      await pumpPage(tester, client);
+      await openAdd(tester);
+      await type(tester, 'cred-name', 'PEM');
+      await type(tester, 'cred-value', 'line one\nline two');
+      await tapKey(tester, 'cred-save');
+      final post = seen.where((r) => r.method == 'POST').single;
+      expect((jsonDecode(post.body) as Map)['value'], 'line one\nline two');
+    });
+
+    testWidgets('the attach type cannot cross the basic boundary on edit', (
+      tester,
+    ) async {
+      final (client, seen) = server();
+      await pumpPage(tester, client);
+      await tapKey(tester, 'cred-edit-cred_3');
+      await tapKey(tester, 'cred-attach-basic');
+      await tapKey(tester, 'cred-attach-header');
+      await tapKey(tester, 'cred-attach-query');
+      await type(tester, 'cred-attach-name', 'api_key');
+      await tapKey(tester, 'cred-save');
+      final patch = seen.where((r) => r.method == 'PATCH').single;
+      expect(((jsonDecode(patch.body) as Map)['http'] as Map)['attach'], {
+        'type': 'query',
+        'name': 'api_key',
       });
-      expect(b.containsKey('value'), isFalse);
+    });
+
+    testWidgets('workspace paths may be Windows paths', (tester) async {
+      final (client, seen) = server();
+      await pumpPage(tester, client);
+      await openAdd(tester);
+      await type(tester, 'cred-name', 'WIN');
+      await type(tester, 'cred-value', 'v');
+      await tapKey(tester, 'cred-scope-workspaces');
+      await type(tester, 'cred-workspaces', 'C:\\work\nD:/play');
+      await tapKey(tester, 'cred-save');
+      final post = seen.where((r) => r.method == 'POST').single;
+      expect((jsonDecode(post.body) as Map)['scope'], {
+        'kind': 'workspaces',
+        'workspaces': ['C:\\work', 'D:/play'],
+      });
+    });
+
+    testWidgets('leaving the page mid-load does not touch ref', (tester) async {
+      final gate = Completer<void>();
+      final slow = MockClient((req) async {
+        await gate.future;
+        return http.Response(
+          req.url.path == '/v1/agent/hosts'
+              ? '[]'
+              : '{"credentials":[],"sets":[]}',
+          200,
+        );
+      });
+      tester.view.physicalSize = const Size(1280, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(app(slow));
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('replace sends a new value, or regenerates', (tester) async {
@@ -967,6 +1077,30 @@ void main() {
         '/v1/credential-sets/deploy',
       );
       expect(find.byKey(const Key('set-deploy')), findsNothing);
+    });
+
+    testWidgets('a new set cannot reuse the name of one that exists', (
+      tester,
+    ) async {
+      final (client, seen) = server(
+        credentials: [view('cred_1', 'CF_TOKEN', 'secret')],
+        sets: [
+          {
+            'name': 'deploy',
+            'members': [
+              {'id': 'cred_1', 'name': 'CF_TOKEN'},
+            ],
+            'updated_at': '2026-11-29T10:00:00Z',
+          },
+        ],
+      );
+      await pumpPage(tester, client);
+      await tapKey(tester, 'set-add');
+      await type(tester, 'set-name', 'deploy');
+      await tapKey(tester, 'set-member-cred_1');
+      await tapKey(tester, 'set-save');
+      expect(find.byKey(const Key('set-problem')), findsOneWidget);
+      expect(seen.where((r) => r.method == 'PUT'), isEmpty);
     });
 
     testWidgets('a set name must match the contract', (tester) async {

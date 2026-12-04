@@ -3,8 +3,10 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 
 import 'accents.dart';
 import 'controls.dart';
+import 'panels.dart' show MonoTag;
 import 'session_status.dart';
-import 'settings/settings_widgets.dart' show SettingsDivider;
+import 'settings/settings_widgets.dart'
+    show SettingsDivider, SettingsItemTile, SettingsNote, TextAction;
 import 'states.dart';
 import 'surfaces.dart' show showAdaptiveSheet;
 import 'theme.dart';
@@ -255,6 +257,24 @@ class _Column extends StatelessWidget {
                   StormButton.danger(label: 'End session', onPressed: () {}),
                   StormButton.text(label: 'Revoke', onPressed: () {}),
                   const StormButton.primary(label: 'Disabled', onPressed: null),
+                ],
+              ),
+            ),
+
+            _Card(
+              label: 'settings item tile',
+              child: SettingsItemTile(
+                title: 'CF_TOKEN',
+                badges: const MonoTag('dev'),
+                details: const [
+                  SettingsNote(
+                    'Everywhere · https://api.example.com',
+                    small: true,
+                  ),
+                ],
+                actions: [
+                  TextAction(label: 'Edit', onTap: () {}),
+                  TextAction(label: 'Delete', danger: true, onTap: () {}),
                 ],
               ),
             ),

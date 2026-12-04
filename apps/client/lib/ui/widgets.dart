@@ -926,6 +926,9 @@ class StormInput extends StatelessWidget {
     this.autofocus = false,
     this.obscureText = false,
     this.autocorrect = true,
+    this.enableSuggestions = true,
+    this.enableIMEPersonalizedLearning = true,
+    this.contextMenuBuilder,
     this.enabled = true,
     this.keyboardType,
     this.textCapitalization = TextCapitalization.none,
@@ -946,6 +949,14 @@ class StormInput extends StatelessWidget {
   final bool autofocus;
   final bool obscureText;
   final bool autocorrect;
+
+  /// Off, with [enableIMEPersonalizedLearning], for a field that holds a
+  /// secret, so the keyboard does not learn it.
+  final bool enableSuggestions;
+  final bool enableIMEPersonalizedLearning;
+
+  /// Replaces the selection menu, e.g. [withoutCopyOrCut].
+  final EditableTextContextMenuBuilder? contextMenuBuilder;
   final bool enabled;
   final TextInputType? keyboardType;
   final TextCapitalization textCapitalization;
@@ -953,6 +964,24 @@ class StormInput extends StatelessWidget {
   final List<TextInputFormatter>? inputFormatters;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
+
+  /// The default selection menu without Copy and Cut, for a field that holds
+  /// a secret.
+  static Widget withoutCopyOrCut(
+    BuildContext context,
+    EditableTextState state,
+  ) => AdaptiveTextSelectionToolbar.buttonItems(
+    anchors: state.contextMenuAnchors,
+    buttonItems: [
+      for (final item in state.contextMenuButtonItems)
+        if (item.type != ContextMenuButtonType.copy &&
+            item.type != ContextMenuButtonType.cut)
+          item,
+    ],
+  );
+
+  static Widget _defaultMenu(BuildContext context, EditableTextState state) =>
+      AdaptiveTextSelectionToolbar.editableText(editableTextState: state);
 
   /// A multiline field ("What happened?") sets both this and [maxLines];
   /// the default keeps every existing single-line caller unchanged.
@@ -968,6 +997,9 @@ class StormInput extends StatelessWidget {
       autofocus: autofocus,
       obscureText: obscureText,
       autocorrect: autocorrect,
+      enableSuggestions: enableSuggestions,
+      enableIMEPersonalizedLearning: enableIMEPersonalizedLearning,
+      contextMenuBuilder: contextMenuBuilder ?? _defaultMenu,
       enabled: enabled,
       keyboardType: keyboardType,
       textCapitalization: textCapitalization,

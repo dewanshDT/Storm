@@ -279,10 +279,30 @@ class CredentialRefusal extends StormApiException {
   final String? code;
 }
 
-String describeCredentialError(String? code, int status) => switch (code) {
+String describeCredentialError(
+  String? code,
+  int status, {
+  String? detail,
+  bool forSet = false,
+}) {
+  final text = _credentialErrorText(code, status, forSet);
+  return detail == null || detail.isEmpty ? text : '$text $detail';
+}
+
+String _credentialErrorText(
+  String? code,
+  int status,
+  bool forSet,
+) => switch (code) {
+  'bad_name' when forSet =>
+    'Set names are lowercase letters, digits and dashes, starting with a '
+        'letter (up to 64).',
   'bad_name' =>
     'Names are capital letters, digits and underscores, starting with a '
         'letter (up to 64).',
+  'bad_env' => 'That environment is not valid. Use dev or staging.',
+  'bad_description' => 'The description is too long (up to 500 characters).',
+  'bad_request_body' => 'The server could not read that request.',
   'name_taken' => 'You already have a credential with that name.',
   'bad_kind' => 'That kind of credential is not supported.',
   'bad_value' => 'That value was not accepted.',
@@ -332,16 +352,25 @@ class CredentialsApi {
 
   String _one(String id) => '$_base/${Uri.encodeComponent(id)}';
 
-  dynamic _decode(http.Response r) {
+  dynamic _decode(http.Response r, {bool forSet = false}) {
     if (r.statusCode < 200 || r.statusCode >= 300) {
       String? code;
+      String? detail;
       try {
         final body = jsonDecode(r.body);
         if (body is Map && body['error'] != null) code = '${body['error']}';
+        if (body is Map && body['message'] is String) {
+          detail = body['message'] as String;
+        }
       } catch (_) {}
       throw CredentialRefusal(
         r.statusCode,
-        describeCredentialError(code, r.statusCode),
+        describeCredentialError(
+          code,
+          r.statusCode,
+          detail: detail,
+          forSet: forSet,
+        ),
         code,
       );
     }
@@ -457,6 +486,7 @@ class CredentialsApi {
                 headers: _headers,
                 body: jsonEncode({'members': members}),
               ),
+              forSet: true,
             )
             as Map<String, dynamic>,
       );
@@ -467,6 +497,7 @@ class CredentialsApi {
         _uri('$_sets/${Uri.encodeComponent(name)}'),
         headers: _headers,
       ),
+      forSet: true,
     );
   }
 

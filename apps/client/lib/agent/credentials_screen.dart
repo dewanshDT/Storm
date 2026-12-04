@@ -1,8 +1,9 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../ui/breakpoints.dart';
 import '../ui/clipboard_copy.dart';
 import '../ui/controls.dart';
 import '../ui/panels.dart' show MonoTag;
@@ -54,6 +55,7 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
   }
 
   Future<void> _load() async {
+    if (!mounted) return;
     final api = _api();
     if (api == null) {
       setState(() => _error = 'Sign in first.');
@@ -72,6 +74,7 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
     } finally {
       api.dispose();
     }
+    if (!mounted) return;
     ref.invalidate(credentialsSummaryProvider);
   }
 
@@ -115,8 +118,8 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
         api: () => _api(),
       ),
     );
+    await _load();
     if (done == true) {
-      await _load();
       if (mounted) {
         settingsToast(context, switch (mode) {
           _FormMode.create => 'Saved.',
@@ -162,6 +165,7 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
     setState(() => _busy = true);
     try {
       await action(api);
+      if (!mounted) return;
       await _load();
     } catch (e) {
       if (mounted) settingsToast(context, describeFailure(e));
@@ -176,14 +180,20 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
       for (final c in _data?.credentials ?? const <CredentialView>[])
         if (c.kind == 'secret') c,
     ];
-    final done = await showAdaptiveSheet<bool>(
+    await showAdaptiveSheet<bool>(
       context: context,
       title: existing == null ? 'New set' : 'Edit ${existing.name}',
       heightFactor: 0.8,
-      builder: (_) =>
-          _SetForm(existing: existing, secrets: secrets, api: () => _api()),
+      builder: (_) => _SetForm(
+        existing: existing,
+        secrets: secrets,
+        taken: {
+          for (final s in _data?.sets ?? const <CredentialSetView>[]) s.name,
+        },
+        api: () => _api(),
+      ),
     );
-    if (done == true) await _load();
+    await _load();
   }
 
   Future<void> _deleteSet(CredentialSetView s) async {
@@ -273,45 +283,25 @@ class _CredentialsScreenState extends ConsumerState<CredentialsScreen> {
         'once.',
       ),
       for (final s in data.sets)
-        Padding(
+        SettingsItemTile(
           key: Key('set-${s.name}'),
-          padding: EdgeInsets.only(top: t.sp * 1.5),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                s.name,
-                style: TextStyle(
-                  fontFamily: StormTokens.monoFamily,
-                  fontSize: t.uiSize,
-                  color: t.text,
-                ),
-              ),
-              SizedBox(height: t.sp * 0.25),
-              SettingsNote(
-                s.members.map((m) => m.name).join(', '),
-                small: true,
-              ),
-              SizedBox(height: t.sp * 0.5),
-              RowActions(
-                children: [
-                  TextAction(
-                    key: Key('set-edit-${s.name}'),
-                    label: 'Edit',
-                    onTap: _busy ? null : () => _openSet(s),
-                  ),
-                  TextAction(
-                    key: Key('set-delete-${s.name}'),
-                    label: 'Delete',
-                    danger: true,
-                    onTap: _busy ? null : () => _deleteSet(s),
-                  ),
-                ],
-              ),
-              SizedBox(height: t.sp),
-              const SettingsDivider(),
-            ],
-          ),
+          title: s.name,
+          details: [
+            SettingsNote(s.members.map((m) => m.name).join(', '), small: true),
+          ],
+          actions: [
+            TextAction(
+              key: Key('set-edit-${s.name}'),
+              label: 'Edit',
+              onTap: _busy ? null : () => _openSet(s),
+            ),
+            TextAction(
+              key: Key('set-delete-${s.name}'),
+              label: 'Delete',
+              danger: true,
+              onTap: _busy ? null : () => _deleteSet(s),
+            ),
+          ],
         ),
       SettingsButtonRow(
         child: StormButton.outline(
@@ -352,7 +342,6 @@ class _CredentialTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.tokens;
     final c = credential;
-    final wide = context.isExpanded;
     final badges = Wrap(
       spacing: t.sp,
       runSpacing: t.sp * 0.5,
@@ -393,84 +382,52 @@ class _CredentialTile extends StatelessWidget {
             '${c.ssh!.allowedHosts.length == 1 ? 'host' : 'hosts'}',
       if (c.sets.isNotEmpty) 'In ${c.sets.join(', ')}',
     ];
-    return Padding(
+    return SettingsItemTile(
       key: Key('credential-${c.id}'),
-      padding: EdgeInsets.only(top: t.sp * 1.5),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: t.sp * 1.5,
-            runSpacing: t.sp * 0.5,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                c.name,
-                style: TextStyle(
-                  fontFamily: StormTokens.monoFamily,
-                  fontSize: t.uiSize,
-                  color: t.text,
-                ),
-              ),
-              badges,
-            ],
+      title: c.name,
+      badges: badges,
+      details: [
+        if (c.description.isNotEmpty) SettingsNote(c.description),
+        SettingsNote(facts.join(' · '), small: true),
+        if (c.fingerprint != null)
+          MonoValue(
+            key: Key('cred-fingerprint-${c.id}'),
+            c.fingerprint!,
+            color: t.text3,
           ),
-          if (c.description.isNotEmpty) ...[
-            SizedBox(height: t.sp * 0.25),
-            SettingsNote(c.description),
-          ],
-          SizedBox(height: t.sp * 0.5),
-          SettingsNote(facts.join(' · '), small: true),
-          if (c.fingerprint != null) ...[
-            SizedBox(height: t.sp * 0.5),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: MonoValue(
-                key: Key('cred-fingerprint-${c.id}'),
-                c.fingerprint!,
-                color: t.text3,
-              ),
-            ),
-          ],
-          SizedBox(height: wide ? t.sp : t.sp * 1.25),
-          Wrap(
-            spacing: t.sp * 1.5,
-            runSpacing: t.sp * 0.5,
-            children: [
-              TextAction(
-                key: Key('cred-edit-${c.id}'),
-                label: 'Edit',
-                onTap: busy ? null : onEdit,
-              ),
-              TextAction(
-                key: Key('cred-replace-${c.id}'),
-                label: c.kind == 'secret' ? 'Replace or regenerate' : 'Replace',
-                accent: c.needsValue,
-                onTap: busy ? null : onReplace,
-              ),
-              if (c.publicKey != null)
-                TextAction(
-                  key: Key('cred-copy-${c.id}'),
-                  label: 'Copy public key',
-                  onTap: busy ? null : onCopyKey,
-                ),
-              TextAction(
-                key: Key('cred-delete-${c.id}'),
-                label: 'Delete',
-                danger: true,
-                onTap: busy ? null : onDelete,
-              ),
-            ],
+      ],
+      actions: [
+        TextAction(
+          key: Key('cred-edit-${c.id}'),
+          label: 'Edit',
+          onTap: busy ? null : onEdit,
+        ),
+        TextAction(
+          key: Key('cred-replace-${c.id}'),
+          label: c.kind == 'secret' ? 'Replace or regenerate' : 'Replace',
+          accent: c.needsValue,
+          onTap: busy ? null : onReplace,
+        ),
+        if (c.publicKey != null)
+          TextAction(
+            key: Key('cred-copy-${c.id}'),
+            label: 'Copy public key',
+            onTap: busy ? null : onCopyKey,
           ),
-          SizedBox(height: t.sp * 1.5),
-          const SettingsDivider(),
-        ],
-      ),
+        TextAction(
+          key: Key('cred-delete-${c.id}'),
+          label: 'Delete',
+          danger: true,
+          onTap: busy ? null : onDelete,
+        ),
+      ],
     );
   }
 }
 
 enum _FormMode { create, edit, replace }
+
+final _absolutePath = RegExp(r'^(/|[A-Za-z]:[\\/])');
 
 final _upper = TextInputFormatter.withFunction(
   (old, next) => next.copyWith(text: next.text.toUpperCase()),
@@ -504,6 +461,8 @@ class _CredentialFormState extends State<_CredentialForm> {
       ? null
       : widget.existing?.env;
   late String _scopeKind = widget.existing?.scope.kind ?? 'global';
+  String? get _initialEnv =>
+      widget.existing?.env == 'prod' ? null : widget.existing?.env;
   late final Set<String> _hostIds = {...?widget.existing?.scope.hosts};
 
   late final _name = TextEditingController(text: widget.existing?.name);
@@ -517,7 +476,7 @@ class _CredentialFormState extends State<_CredentialForm> {
   bool _generate = false;
   String _charset = 'alnum';
   final _length = TextEditingController(text: '32');
-  final _value = TextEditingController();
+  final _value = MaskedTextController();
   final _sshKey = MaskedTextController();
   final _passphrase = TextEditingController();
   late final _allowedHosts = TextEditingController(
@@ -528,6 +487,7 @@ class _CredentialFormState extends State<_CredentialForm> {
     text: (widget.existing?.http?.baseUrls ?? const []).join('\n'),
   );
   late String _attach = widget.existing?.http?.attachType ?? 'bearer';
+  String? get _initialAttach => widget.existing?.http?.attachType;
   late final _attachName = TextEditingController(
     text: widget.existing?.http?.attachName,
   );
@@ -598,8 +558,8 @@ class _CredentialFormState extends State<_CredentialForm> {
       if (_scopeKind == 'workspaces') {
         final paths = _lines(_workspaces.text);
         if (paths.isEmpty) return 'Add at least one workspace path.';
-        if (paths.any((p) => !p.startsWith('/'))) {
-          return 'Workspace paths start with /.';
+        if (paths.any((p) => !_absolutePath.hasMatch(p))) {
+          return 'Workspace paths are absolute: start with / or a drive.';
         }
       }
     }
@@ -648,6 +608,16 @@ class _CredentialFormState extends State<_CredentialForm> {
     }
     return null;
   }
+
+  static bool _same(Object? a, Object? b) => jsonEncode(a) == jsonEncode(b);
+
+  static bool _sameScope(CredentialScope a, CredentialScope b) =>
+      a.kind == b.kind &&
+      _same(
+        a.hosts.toSet().toList()..sort(),
+        b.hosts.toSet().toList()..sort(),
+      ) &&
+      _same(a.workspaces, b.workspaces);
 
   CredentialScope get _scope => switch (_scopeKind) {
     'hosts' => CredentialScope.hosts([..._hostIds]..sort()),
@@ -718,15 +688,35 @@ class _CredentialFormState extends State<_CredentialForm> {
           http: _kind == 'http' ? _httpBinding : null,
         );
       } else if (_edit) {
+        final was = widget.existing!;
+        final scopeChanged = !_sameScope(was.scope, _scope);
+        final sshChanged =
+            _kind == 'ssh' && !_same(was.ssh?.toJson(), _sshBinding.toJson());
+        final httpChanged =
+            _kind == 'http' &&
+            !_same(was.http?.toJson(), _httpBinding.toJson());
+        final description = _description.text.trim();
+        final envChanged = _env != _initialEnv;
+        final changed =
+            _name.text != was.name ||
+            description != was.description ||
+            envChanged ||
+            scopeChanged ||
+            sshChanged ||
+            httpChanged;
+        if (!changed) {
+          if (mounted) Navigator.of(context).pop(false);
+          return;
+        }
         await api.update(
           id!,
-          name: _name.text,
-          description: _description.text.trim(),
-          env: _env,
-          clearEnv: _env == null,
-          scope: _scope,
-          ssh: _kind == 'ssh' ? _sshBinding : null,
-          http: _kind == 'http' ? _httpBinding : null,
+          name: _name.text != was.name ? _name.text : null,
+          description: description != was.description ? description : null,
+          env: envChanged ? _env : null,
+          clearEnv: envChanged && _env == null,
+          scope: scopeChanged ? _scope : null,
+          ssh: sshChanged ? _sshBinding : null,
+          http: httpChanged ? _httpBinding : null,
         );
       } else {
         await api.replaceValue(
@@ -752,6 +742,7 @@ class _CredentialFormState extends State<_CredentialForm> {
     String label, {
     String? hint,
     bool obscure = false,
+    bool value = false,
     int? lines,
     List<TextInputFormatter>? formatters,
     TextInputType? keyboard,
@@ -764,6 +755,9 @@ class _CredentialFormState extends State<_CredentialForm> {
       hintText: hint,
       obscureText: obscure,
       autocorrect: false,
+      enableSuggestions: !(value || obscure),
+      enableIMEPersonalizedLearning: !(value || obscure),
+      contextMenuBuilder: value || obscure ? StormInput.withoutCopyOrCut : null,
       minLines: lines,
       maxLines: lines ?? 1,
       inputFormatters: formatters,
@@ -929,7 +923,7 @@ class _CredentialFormState extends State<_CredentialForm> {
       onSelected: _busy ? null : (g) => setState(() => _generate = g),
     ),
     if (!_generate)
-      _field('cred-value', _value, 'Value', obscure: true)
+      _field('cred-value', _value, 'Value', value: true, lines: 5)
     else ...[
       _field(
         'cred-length',
@@ -958,6 +952,7 @@ class _CredentialFormState extends State<_CredentialForm> {
       _sshKey,
       'OpenSSH private key',
       hint: '-----BEGIN OPENSSH PRIVATE KEY-----',
+      value: true,
       lines: 5,
     ),
     _field(
@@ -1008,11 +1003,19 @@ class _CredentialFormState extends State<_CredentialForm> {
     SizedBox(height: context.tokens.sp * 1.5),
     ChoiceChips<String>(
       key: const Key('cred-attach'),
-      options: const [
-        ChoiceOption('bearer', 'Bearer', key: Key('cred-attach-bearer')),
-        ChoiceOption('basic', 'Basic', key: Key('cred-attach-basic')),
-        ChoiceOption('header', 'Header', key: Key('cred-attach-header')),
-        ChoiceOption('query', 'Query', key: Key('cred-attach-query')),
+      options: [
+        for (final (id, label) in const [
+          ('bearer', 'Bearer'),
+          ('basic', 'Basic'),
+          ('header', 'Header'),
+          ('query', 'Query'),
+        ])
+          ChoiceOption(
+            id,
+            label,
+            key: Key('cred-attach-$id'),
+            enabled: !_edit || (id == 'basic') == (_initialAttach == 'basic'),
+          ),
       ],
       selected: _attach,
       onSelected: _busy ? null : (a) => setState(() => _attach = a),
@@ -1069,11 +1072,15 @@ class _SetForm extends StatefulWidget {
   const _SetForm({
     required this.existing,
     required this.secrets,
+    required this.taken,
     required this.api,
   });
 
   final CredentialSetView? existing;
   final List<CredentialView> secrets;
+
+  /// Names of the sets that exist: saving one is an upsert.
+  final Set<String> taken;
   final CredentialsApi? Function() api;
 
   @override
@@ -1103,6 +1110,10 @@ class _SetFormState extends State<_SetForm> {
             'Use lowercase letters, digits and dashes, starting with a '
             'letter (up to 64).',
       );
+      return;
+    }
+    if (widget.existing == null && widget.taken.contains(name)) {
+      setState(() => _problem = 'You already have a set with that name.');
       return;
     }
     if (_ticked.isEmpty) {

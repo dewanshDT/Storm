@@ -217,6 +217,65 @@ class TextAction extends StatelessWidget {
 }
 
 /// Text actions side by side, as on a vault or host row.
+/// One item in a settings list that is more than a row: a mono [title] with
+/// optional [badges], stacked [details], then [actions], closed by a divider.
+class SettingsItemTile extends StatelessWidget {
+  const SettingsItemTile({
+    super.key,
+    required this.title,
+    this.badges,
+    this.details = const [],
+    this.actions = const [],
+  });
+
+  final String title;
+  final Widget? badges;
+  final List<Widget> details;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.tokens;
+    return Padding(
+      padding: EdgeInsets.only(top: t.sp * 1.5),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: t.sp * 0.5,
+        children: [
+          Wrap(
+            spacing: t.sp * 1.5,
+            runSpacing: t.sp * 0.5,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontFamily: StormTokens.monoFamily,
+                  fontSize: t.uiSize,
+                  color: t.text,
+                ),
+              ),
+              ?badges,
+            ],
+          ),
+          ...details,
+          if (actions.isNotEmpty)
+            Padding(
+              padding: EdgeInsets.only(top: t.sp * 0.5),
+              child: Wrap(
+                spacing: t.sp * 1.5,
+                runSpacing: t.sp * 0.5,
+                children: actions,
+              ),
+            ),
+          SizedBox(height: t.sp),
+          const SettingsDivider(),
+        ],
+      ),
+    );
+  }
+}
+
 class RowActions extends StatelessWidget {
   const RowActions({super.key, required this.children});
 
