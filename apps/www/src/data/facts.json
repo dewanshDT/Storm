@@ -71,6 +71,13 @@
       "approval": false
     },
     {
+      "name": "list_credentials",
+      "description": "List the credentials Storm can use for this session, never their values. Each entry has its name, kind (ssh, http or secret), description, env and `use`: the exact way to use it. Takes no arguments.",
+      "access": "agents",
+      "agents": true,
+      "approval": false
+    },
+    {
       "name": "list_scripts",
       "description": "The kit vault's canonical scripts: names, sizes, modified times, Sorted. Optionally filter to one topic with prefix (e.g. 'psi-item-import/').",
       "access": "read",

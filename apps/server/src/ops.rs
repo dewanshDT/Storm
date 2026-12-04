@@ -2371,6 +2371,7 @@ pub async fn revoke_host(state: &Shared, actor: &Actor, host_id: &str) -> ApiRes
     state.agent.revoke_host(host_id).map_err(internal)?;
     sweep_gateway_sessions(state);
     forget_provider_credential_host(state, host_id).await;
+    credentials::forget_host(state, host_id).await;
     Ok(())
 }
 
@@ -8626,6 +8627,7 @@ async fn connect_builtin(
 /// invariant I4). Runs on every boot; idempotent.
 pub async fn reconcile_single_user(state: &Shared) -> anyhow::Result<()> {
     reconcile_provider_credential(state).await?;
+    credentials::reconcile(state).await?;
     let account = {
         let auth_db = state.auth_db.lock().await;
         auth_db.account()?
@@ -8704,6 +8706,7 @@ pub use notifications::{
     unpause_notifications,
 };
 
+pub mod credentials;
 pub mod notify;
 
 pub mod push;

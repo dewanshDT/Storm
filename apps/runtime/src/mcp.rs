@@ -170,7 +170,7 @@ pub const NOTIFY_ALLOWED_TOOLS: [&str; 2] = ["notify", "cancel_notify"];
 /// reading Storm, so its reads before a delete or a spawn never stop on
 /// the CLI's prompt. Every server tool not in its write or spawn lists,
 /// held to them by a test.
-pub const READ_ALLOWED_TOOLS: [&str; 12] = [
+pub const READ_ALLOWED_TOOLS: [&str; 13] = [
     "list_vaults",
     "get_vault",
     "search",
@@ -181,6 +181,7 @@ pub const READ_ALLOWED_TOOLS: [&str; 12] = [
     "get_note_history",
     "get_note_version",
     "session_context",
+    "list_credentials",
     "list_scripts",
     "get_script",
 ];

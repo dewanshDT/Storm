@@ -132,7 +132,12 @@ impl Code {
 
     /// The detail goes to the journal; the caller gets the code only.
     pub fn internal(e: impl std::fmt::Display) -> Self {
-        tracing::warn!(error = %e, "token sync: internal error");
+        Self::internal_in("token sync", e)
+    }
+
+    /// As [`internal`](Self::internal), logged under `area`.
+    pub fn internal_in(area: &'static str, e: impl std::fmt::Display) -> Self {
+        tracing::warn!(error = %e, "{area}: internal error");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal")
     }
 }
