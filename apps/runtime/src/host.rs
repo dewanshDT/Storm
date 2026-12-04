@@ -4350,6 +4350,14 @@ impl Host {
                         },
                     }
                 }
+                op @ Op::Place { name, .. } => {
+                    match crate::secret::place(&server, op, reauth).await {
+                        Ok(placed) => Answer::Placed { placed },
+                        Err(e) => Answer::Error {
+                            error: e.into_body(Some(name)),
+                        },
+                    }
+                }
                 op @ Op::Generate { name, .. } => {
                     match crate::secret::generate(&server, op, reauth).await {
                         Ok(created) => Answer::Created { created },

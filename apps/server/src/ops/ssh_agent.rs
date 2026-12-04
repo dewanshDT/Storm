@@ -128,7 +128,11 @@ fn own_session(
 
 /// The active ssh credentials in scope for the session, by the one scope
 /// check every host-side feature shares.
-fn in_scope_ssh(state: &Shared, host: &Host, session_id: &str) -> Result<Vec<Row>, Code> {
+pub(super) fn in_scope_ssh(
+    state: &Shared,
+    host: &Host,
+    session_id: &str,
+) -> Result<Vec<Row>, Code> {
     let caps = state.agent.host_live(&host.id).capabilities;
     let (found, _) =
         session_in_scope(state, session_id, &host.id, caps.as_ref()).map_err(Code::internal)?;

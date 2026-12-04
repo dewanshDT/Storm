@@ -8709,6 +8709,7 @@ pub use notifications::{
 pub mod credentials;
 pub mod notify;
 pub mod secret_host;
+pub mod secret_place;
 pub mod ssh_agent;
 
 pub mod push;

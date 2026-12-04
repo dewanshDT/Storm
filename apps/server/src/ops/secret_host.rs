@@ -33,10 +33,15 @@ pub const GENERATE_PER_ROOT: u32 = 20;
 /// What a host sends: whether it can prove who connects to its socket.
 pub const IDENTITY_HEADER: &str = "x-storm-identity";
 
+/// How many `place --ssh` a session may start a minute.
+pub const PLACES_PER_WINDOW: u32 = 10;
+
 #[derive(Default)]
 struct Ledger {
     used: HashSet<(String, String)>,
     refusals: HashMap<String, (Instant, u32)>,
+    places: HashMap<String, (Instant, u32)>,
+    destinations: HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// What the pull routes remember: which credentials a session already used
@@ -59,6 +64,38 @@ impl Guard {
         g.used.insert((session.to_string(), credential.to_string()))
     }
 
+    /// The lock one destination's placements take turns on, so two writes to
+    /// one file never interleave. Idle entries are dropped when the table fills.
+    pub(super) fn destination_lock(
+        &self,
+        destination: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.ledger();
+        if g.destinations.len() >= MAX_TRACKED {
+            g.destinations
+                .retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+        }
+        g.destinations
+            .entry(destination.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Counts one placement; `false` once the window's allowance is spent.
+    pub(super) fn place_allowed(&self, session: &str) -> bool {
+        let mut g = self.ledger();
+        if g.places.len() >= MAX_TRACKED {
+            g.places.clear();
+        }
+        let now = Instant::now();
+        let slot = g.places.entry(session.to_string()).or_insert((now, 0));
+        if now.duration_since(slot.0) >= REFUSAL_WINDOW {
+            *slot = (now, 0);
+        }
+        slot.1 += 1;
+        slot.1 <= PLACES_PER_WINDOW
+    }
+
     /// Whether one more refusal row may be written for this session now. The
     /// refusal itself is never skipped, only its audit row once past the cap.
     fn refusal_budget(&self, session: &str) -> bool {
@@ -76,11 +113,11 @@ impl Guard {
     }
 }
 
-fn internal(e: impl std::fmt::Display) -> Code {
+pub(super) fn internal(e: impl std::fmt::Display) -> Code {
     Code::internal_in("credentials", e)
 }
 
-fn record(auth_db: &crate::auth::AuthDb, name: &str, user: Option<&str>, detail: Value) {
+pub(super) fn record(auth_db: &crate::auth::AuthDb, name: &str, user: Option<&str>, detail: Value) {
     let at = crate::index::now_rfc3339();
     if let Err(e) = auth_db.record_event(name, user, None, &at, &detail.to_string()) {
         tracing::warn!(error = %e, event = name, "could not record a credential security event");
@@ -89,13 +126,26 @@ fn record(auth_db: &crate::auth::AuthDb, name: &str, user: Option<&str>, detail:
 
 /// A refusal: a stable code, and a `credential_refused` row naming the
 /// session, host, credential name (when well formed) and reason.
-async fn refuse(
+pub(super) async fn refuse(
     state: &Shared,
     host: &Host,
     session: &str,
     name: Option<&str>,
     status: StatusCode,
     code: &'static str,
+) -> Code {
+    refuse_why(state, host, session, name, status, code, None).await
+}
+
+/// As [`refuse`], with a fixed-vocabulary detail (never remote text).
+pub(super) async fn refuse_why(
+    state: &Shared,
+    host: &Host,
+    session: &str,
+    name: Option<&str>,
+    status: StatusCode,
+    code: &'static str,
+    why: Option<&'static str>,
 ) -> Code {
     if state.gateway.secret_guard.refusal_budget(session) {
         let auth_db = state.auth_db.lock().await;
@@ -104,12 +154,19 @@ async fn refuse(
         if let Some(name) = name.filter(|n| cred::valid_name(n) || cred::valid_set_name(n)) {
             detail["name"] = Value::String(name.to_string());
         }
+        if let Some(why) = why {
+            detail["why"] = Value::String(why.to_string());
+        }
         record(&auth_db, event::REFUSED, None, detail);
     }
     let refusal = Code::new(status, code);
+    let text = match why {
+        Some(why) => format!("{} ({why})", reason_text(code)),
+        None => reason_text(code).to_string(),
+    };
     match name.filter(|n| cred::valid_name(n) || cred::valid_set_name(n)) {
-        Some(n) => refusal.with_message(format!("{n}: {}", reason_text(code))),
-        None => refusal,
+        Some(n) => refusal.with_message(format!("{n}: {text}")),
+        None => refusal.with_message(text),
     }
 }
 
@@ -127,17 +184,28 @@ fn reason_text(code: &str) -> &'static str {
         "generate_limit" => "this session tree has made as many credentials as an agent may",
         "no_workspace" => "the session's workspace is not known, so a scoped secret cannot be made",
         "name_taken" => "a credential with that name already exists",
+        "no_ssh_credential" => {
+            "no ssh credential in scope lists that host (a non-default port is written [host]:port in its allowed hosts)"
+        }
+        "host_key_not_allowed" => "the host's key is not one the ssh credential allows",
+        "connect_failed" => "could not connect to the host",
+        "auth_failed" => "the host did not accept the ssh credential for that user",
+        "remote_failed" => "the write on the host failed",
+        "value_unquotable" => "the value cannot be written with that --quote",
+        "bad_target" => "not a user@host[:port]:/absolute/path target",
+        "ssh_client_missing" => "this Storm server has no ssh client installed (openssh-client)",
+        "rate_limited" => "too many placements from this session; try again in a minute",
         _ => "refused",
     }
 }
 
-struct Entered {
-    session: SessionRecord,
-    caps: Option<crate::agent::Capabilities>,
+pub(super) struct Entered {
+    pub(super) session: SessionRecord,
+    pub(super) caps: Option<crate::agent::Capabilities>,
 }
 
 /// The session must be this host's and running.
-async fn enter(
+pub(super) async fn enter(
     state: &Shared,
     host: &Host,
     session_id: &str,
@@ -177,7 +245,7 @@ async fn enter(
     Ok(Entered { session, caps })
 }
 
-fn open(state: &Shared, row: &Row) -> Option<Secret> {
+pub(super) fn open(state: &Shared, row: &Row) -> Option<Secret> {
     let plain = state
         .gateway
         .keys
@@ -216,7 +284,7 @@ pub struct PulledSet {
     pub members: Vec<Pulled>,
 }
 
-async fn used(state: &Shared, host: &Host, entered: &Entered, row: &Row) {
+pub(super) async fn used(state: &Shared, host: &Host, entered: &Entered, row: &Row) {
     if !state
         .gateway
         .secret_guard
@@ -312,7 +380,7 @@ async fn pull_in(
     })
 }
 
-fn scope_of(
+pub(super) fn scope_of(
     state: &Shared,
     entered: &Entered,
     host: &Host,

@@ -439,6 +439,12 @@ pub fn router(state: Shared, mcp: crate::mcp::McpOptions) -> Router {
             get(runtime_secret_pull),
         )
         .route(
+            "/v1/runtime/sessions/{id}/credentials/secret/{name}/place",
+            post(runtime_secret_place).layer(axum::extract::DefaultBodyLimit::max(
+                crate::ops::secret_place::MAX_BODY,
+            )),
+        )
+        .route(
             "/v1/runtime/sessions/{id}/credential-sets/{set}",
             get(runtime_secret_set_pull),
         )
@@ -2866,6 +2872,29 @@ async fn runtime_secret_set_pull(
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(pulled),
+    )
+        .into_response())
+}
+
+async fn runtime_secret_place(
+    State(state): State<Shared>,
+    Extension(auth): Extension<HostAuth>,
+    headers: HeaderMap,
+    Path((id, name)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Result<Response, crate::gateway::provider::Code> {
+    let placed = crate::ops::secret_place::place(
+        &state,
+        &auth.host,
+        &id,
+        &name,
+        &body,
+        identity_verified(&headers),
+    )
+    .await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(placed),
     )
         .into_response())
 }
@@ -24548,7 +24577,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             by("GLOBAL_ONE")["use"],
-            "storm-runtime secret run GLOBAL_ONE -- <cmd>"
+            "storm-runtime secret run GLOBAL_ONE -- <cmd>; or place it on a host: storm-runtime secret place GLOBAL_ONE --ssh user@host:/path --as VAR"
         );
         assert_eq!(by("GLOBAL_ONE")["readable_by_agents"], true);
         assert_eq!(by("GH_KEY")["use"], "not available on this host yet");
@@ -25179,6 +25208,9 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    mod secret_place_tests {
+        include!("ops/secret_place_tests.rs");
+    }
     mod secret_host_tests {
         include!("ops/secret_host_tests.rs");
     }

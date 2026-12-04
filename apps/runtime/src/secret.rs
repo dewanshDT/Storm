@@ -26,6 +26,8 @@ pub const HANDLE_ENV: &str = "STORM_SESSION_HANDLE";
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The server connects, writes and reads back: up to its own 40 s.
+const PLACE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many pulls of one request run at once.
 const PULL_PARALLEL: usize = 4;
 const MAX_NAMES: usize = 64;
@@ -46,6 +48,18 @@ const SERVER_CODES: &[&str] = &[
     "identity_unverified",
     "set_partly_out_of_scope",
     "generate_limit",
+    "no_ssh_credential",
+    "ssh_client_missing",
+    "host_key_not_allowed",
+    "connect_failed",
+    "auth_failed",
+    "remote_failed",
+    "value_unquotable",
+    "bad_target",
+    "bad_var",
+    "bad_mode",
+    "bad_quote",
+    "rate_limited",
     "internal",
 ];
 
@@ -101,6 +115,104 @@ impl Charset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum QuoteMode {
+    None,
+    Single,
+    Double,
+}
+
+impl QuoteMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Single => "single",
+            Self::Double => "double",
+        }
+    }
+}
+
+/// Where `place --ssh` writes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Target {
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+pub fn valid_var(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=128).contains(&b.len())
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+fn valid_user(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=32).contains(&b.len())
+        && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+fn valid_host(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 || s.starts_with(['-', '.']) {
+        return false;
+    }
+    if s.contains(':') {
+        return s.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    s.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+fn valid_path(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() > 1
+        && s.len() <= 4096
+        && !s.ends_with('/')
+        && !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+}
+
+/// `USER@HOST[:PORT]:/abs/path`, with an IPv6 host in brackets.
+pub fn parse_target(text: &str) -> Option<Target> {
+    let (user, rest) = text.split_once('@')?;
+    let (host, rest) = match rest.strip_prefix('[') {
+        Some(bracketed) => {
+            let (host, after) = bracketed.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            (host, after.strip_prefix(':')?)
+        }
+        None => rest.split_once(':')?,
+    };
+    let (port, path) = match rest.split_once(':') {
+        Some((port, path)) if !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()) => {
+            (port.parse::<u16>().ok().filter(|p| *p != 0)?, path)
+        }
+        _ => (22, rest),
+    };
+    (valid_user(user) && valid_host(host) && valid_path(path)).then(|| Target {
+        user: user.into(),
+        host: host.into(),
+        port,
+        path: path.into(),
+    })
+}
+
+/// Three octal digits, with an optional leading 0.
+pub fn normalise_mode(s: &str) -> Option<String> {
+    let digits = match s.len() {
+        3 => s,
+        4 => s.strip_prefix('0')?,
+        _ => return None,
+    };
+    digits
+        .bytes()
+        .all(|c| (b'0'..=b'7').contains(&c))
+        .then(|| digits.to_string())
+}
+
 pub const ABOUT: &str = "Use the user's secrets without seeing them";
 pub const LONG_ABOUT: &str = "Use the user's secrets without seeing them.\n\n\
 A secret's value is never printed: not by these commands, not in their errors. \
@@ -137,19 +249,43 @@ pub enum Command {
         #[arg(last = true, required = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
-    /// Run a command with one secret on its standard input, with no
-    /// trailing newline unless asked. Its output is not touched.
+    /// Hand one secret on: to a command's standard input (`--pipe`), or into
+    /// an env file on another machine (`--ssh`), which Storm's server writes
+    /// over ssh so the value never reaches this host. Nothing prints it.
     ///
     /// storm-runtime secret place TOKEN --pipe -- some-tool login --stdin
+    /// storm-runtime secret place TOKEN --ssh deploy@app.example.com:/srv/app/.env --as APP_TOKEN
     Place {
         name: String,
         /// Pass the value on the command's standard input.
-        #[arg(long, required = true)]
+        #[arg(long, required_unless_present = "ssh", conflicts_with = "ssh")]
         pipe: bool,
-        /// End the value with a newline.
-        #[arg(long)]
+        /// End the piped value with a newline.
+        #[arg(long, requires = "pipe")]
         newline: bool,
-        #[arg(last = true, required = true, allow_hyphen_values = true)]
+        /// Write it into this file: [USER@]HOST[:PORT]:/absolute/path. The
+        /// user is required, and the host must be listed in the allowed
+        /// hosts of an ssh credential in scope.
+        #[arg(long, requires = "var")]
+        ssh: Option<String>,
+        /// The variable to set, as `VAR=value` in that file.
+        #[arg(long = "as", requires = "ssh")]
+        var: Option<String>,
+        /// The file's mode (octal, such as 600). Default: keep its own, else 600.
+        #[arg(long, requires = "ssh")]
+        mode: Option<String>,
+        /// The ssh credential to use (default: the first in scope that lists the host).
+        #[arg(long, requires = "ssh")]
+        with: Option<String>,
+        /// How the value is written after `VAR=`.
+        #[arg(long, value_enum, default_value = "none", requires = "ssh")]
+        quote: QuoteMode,
+        #[arg(
+            last = true,
+            required_unless_present = "ssh",
+            conflicts_with = "ssh",
+            allow_hyphen_values = true
+        )]
         command: Vec<OsString>,
     },
     /// Make a new random secret scoped to this session's workspace. Prints
@@ -245,10 +381,82 @@ fn execute(command: Command) -> Result<i32, Failure> {
         }
         Command::Place {
             name,
-            newline,
-            command,
+            ssh: Some(ssh),
+            var,
+            mode,
+            with,
+            quote,
             ..
         } => {
+            check_names(std::slice::from_ref(&name))?;
+            let bad = |what: &str| Failure {
+                code: "bad_target".into(),
+                name: None,
+                message: what.into(),
+            };
+            let target = parse_target(&ssh).ok_or_else(|| {
+                bad("expected USER@HOST[:PORT]:/absolute/path (the user is required)")
+            })?;
+            let var = var
+                .filter(|v| valid_var(v))
+                .ok_or_else(|| Failure::local("bad_var", "--as takes a name like APP_TOKEN"))?;
+            let mode = match mode {
+                Some(m) => Some(normalise_mode(&m).ok_or_else(|| {
+                    Failure::local("bad_mode", "--mode takes octal digits, such as 600")
+                })?),
+                None => None,
+            };
+            if let Some(with) = &with
+                && !valid_name(with)
+            {
+                return Err(Failure {
+                    code: "bad_name".into(),
+                    name: Some(
+                        with.chars()
+                            .filter(char::is_ascii_graphic)
+                            .take(64)
+                            .collect(),
+                    ),
+                    message: "names are upper case letters, digits and _".into(),
+                });
+            }
+            let op = Op::Place {
+                name: name.clone(),
+                target: target.clone(),
+                var: var.clone(),
+                mode,
+                with,
+                quote: quote.as_str().to_string(),
+            };
+            match request(op)? {
+                Answer::Placed { placed } => {
+                    println!("{}", placed.line(&name, &target, &var));
+                    if let Some(warning) = &placed.warning {
+                        eprintln!("storm-runtime secret: warning: {warning}");
+                    }
+                    Ok(0)
+                }
+                _ => Err(Failure::local(
+                    "bad_answer",
+                    "unexpected answer from the host",
+                )),
+            }
+        }
+        Command::Place {
+            name,
+            newline,
+            command,
+            var,
+            mode,
+            with,
+            ..
+        } => {
+            if var.is_some() || mode.is_some() || with.is_some() {
+                return Err(Failure::local(
+                    "bad_request",
+                    "--as, --mode and --with go with --ssh",
+                ));
+            }
             check_names(std::slice::from_ref(&name))?;
             let mut values = match request(Op::Get { names: vec![name] })? {
                 Answer::Values { values } => values,
@@ -444,6 +652,49 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+    Place {
+        name: String,
+        target: Target,
+        var: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<String>,
+        quote: String,
+    },
+}
+
+/// What the server did for a `place --ssh`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Placed {
+    pub status: String,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+impl Placed {
+    /// The one line the CLI prints; it has no value to print.
+    pub fn line(&self, name: &str, target: &Target, var: &str) -> String {
+        let at = format!("{}:{}", target.host, target.path);
+        let unverified = if self.status == "placed_unverified" {
+            ", could not be read back: the file is over 1 MiB"
+        } else {
+            ""
+        };
+        match (self.status.as_str(), &self.backup_path) {
+            ("unchanged", _) => {
+                format!("unchanged {name} as {var} in {at} (it already had that value)")
+            }
+            (_, Some(backup)) => {
+                format!("placed {name} as {var} in {at} (backup: {backup}{unverified})")
+            }
+            _ => format!("placed {name} as {var} in {at} (new file, no backup{unverified})"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -473,6 +724,7 @@ pub struct ErrorBody {
 pub enum Answer {
     Values { values: Vec<Named> },
     Created { created: Created },
+    Placed { placed: Placed },
     Error { error: ErrorBody },
     Refused { storm_error: String },
 }
@@ -510,6 +762,7 @@ fn request(op: Op) -> Result<Answer, Failure> {
             "this is not running inside a Storm agent session",
         )
     })?;
+    let op_is_place = matches!(op, Op::Place { .. });
     let mut line = serde_json::to_vec(&SecretLine { handle, secret: op })
         .map_err(|_| Failure::local("bad_request", "cannot encode the request"))?;
     line.push(b'\n');
@@ -517,7 +770,10 @@ fn request(op: Op) -> Result<Answer, Failure> {
     let mut stream =
         crate::platform::ipc::connect_blocking(socket.as_os_str()).map_err(|_| unreachable())?;
     stream.write_all(&line).map_err(|_| unreachable())?;
-    stream.set_read_timeout(Some(READ_TIMEOUT));
+    stream.set_read_timeout(Some(match &op_is_place {
+        true => PLACE_TIMEOUT,
+        false => READ_TIMEOUT,
+    }));
     let mut answer = stream
         .read_line_bytes(MAX_ANSWER)
         .map_err(|e| match e.kind() {
@@ -583,6 +839,57 @@ pub fn validate(op: &Op) -> Result<(), ErrorBody> {
         }
         Op::Generate { name, .. } if !valid_name(name) => {
             Err(bad(name, "names are upper case letters, digits and _"))
+        }
+        Op::Place {
+            name,
+            target,
+            var,
+            mode,
+            with,
+            quote,
+        } => {
+            if !valid_name(name) {
+                return Err(bad(name, "names are upper case letters, digits and _"));
+            }
+            if let Some(with) = with.as_deref().filter(|w| !valid_name(w)) {
+                return Err(bad(with, "names are upper case letters, digits and _"));
+            }
+            let refuse = |code: &str, message: &str| ErrorBody {
+                code: code.into(),
+                name: None,
+                message: Some(message.into()),
+            };
+            let well_formed = parse_target(&format!(
+                "{}@{}:{}:{}",
+                target.user,
+                if target.host.contains(':') {
+                    format!("[{}]", target.host)
+                } else {
+                    target.host.clone()
+                },
+                target.port,
+                target.path
+            ))
+            .is_some_and(|t| t == *target);
+            if !well_formed {
+                return Err(refuse(
+                    "bad_target",
+                    "not a user@host[:port]:/absolute/path target",
+                ));
+            }
+            if !valid_var(var) {
+                return Err(refuse("bad_var", "--as takes a name like APP_TOKEN"));
+            }
+            if mode
+                .as_deref()
+                .is_some_and(|m| normalise_mode(m).as_deref() != Some(m))
+            {
+                return Err(refuse("bad_mode", "--mode takes octal digits, such as 600"));
+            }
+            if !matches!(quote.as_str(), "none" | "single" | "double") {
+                return Err(refuse("bad_quote", "--quote is none, single or double"));
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -683,8 +990,16 @@ async fn fetch(
     request: reqwest::RequestBuilder,
     on_unauthorized: &tokio::sync::Notify,
 ) -> Result<Vec<u8>, PullError> {
+    fetch_within(request, on_unauthorized, PULL_TIMEOUT).await
+}
+
+async fn fetch_within(
+    request: reqwest::RequestBuilder,
+    on_unauthorized: &tokio::sync::Notify,
+    timeout: Duration,
+) -> Result<Vec<u8>, PullError> {
     let response = request
-        .timeout(PULL_TIMEOUT)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|_| PullError::Unreachable)?;
@@ -817,6 +1132,50 @@ pub async fn generate(
     parse(fetch(request, on_unauthorized).await?)
 }
 
+/// What the server reads for a placement: no value anywhere in it.
+#[derive(Serialize)]
+struct PlaceBody<'a> {
+    target: &'a Target,
+    var: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    with: Option<&'a str>,
+    quote: &'a str,
+}
+
+pub async fn place(
+    server: &Server<'_>,
+    op: &Op,
+    on_unauthorized: &tokio::sync::Notify,
+) -> Result<Placed, PullError> {
+    let Op::Place {
+        name,
+        target,
+        var,
+        mode,
+        with,
+        quote,
+    } = op
+    else {
+        return Err(PullError::Unsupported);
+    };
+    let url = server.url(&["credentials", "secret", name, "place"])?;
+    let request = server
+        .http
+        .post(url)
+        .bearer_auth(server.token)
+        .header(IDENTITY_HEADER, server.identity)
+        .json(&PlaceBody {
+            target,
+            var,
+            mode: mode.as_deref(),
+            with: with.as_deref(),
+            quote,
+        });
+    parse(fetch_within(request, on_unauthorized, PLACE_TIMEOUT).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,6 +1230,114 @@ mod tests {
         assert!(newline);
         assert_eq!(command, ["cat"]);
         assert!(parse_args(&["place", "A_KEY", "--pipe"]).is_err());
+    }
+
+    #[test]
+    fn place_takes_a_pipe_or_an_ssh_target_but_not_both() {
+        let Command::Place {
+            ssh,
+            var,
+            mode,
+            with,
+            quote,
+            ..
+        } = parse_args(&[
+            "place",
+            "A_KEY",
+            "--ssh",
+            "deploy@app.example:2222:/srv/.env",
+            "--as",
+            "APP_TOKEN",
+            "--mode",
+            "600",
+            "--with",
+            "DEPLOY",
+            "--quote",
+            "single",
+        ])
+        .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(ssh.as_deref(), Some("deploy@app.example:2222:/srv/.env"));
+        assert_eq!(var.as_deref(), Some("APP_TOKEN"));
+        assert_eq!(
+            (mode.as_deref(), with.as_deref()),
+            (Some("600"), Some("DEPLOY"))
+        );
+        assert_eq!(quote, QuoteMode::Single);
+        assert!(parse_args(&["place", "A", "--ssh", "u@h:/x"]).is_err());
+        assert!(
+            parse_args(&[
+                "place", "A", "--ssh", "u@h:/x", "--as", "V", "--pipe", "--", "cat"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(&["place", "A", "--ssh", "u@h:/x", "--as", "V", "--", "cat"]).is_err());
+        assert!(
+            parse_args(&["place", "A", "--ssh", "u@h:/x", "--as", "V", "--quote", "x"]).is_err()
+        );
+    }
+
+    #[test]
+    fn targets_parse_with_an_optional_port_and_a_required_user() {
+        let t = |s: &str| parse_target(s).map(|t| (t.user, t.host, t.port, t.path));
+        let some =
+            |u: &str, h: &str, p: u16, path: &str| Some((u.into(), h.into(), p, path.into()));
+        assert_eq!(
+            t("deploy@app.example:/srv/.env"),
+            some("deploy", "app.example", 22, "/srv/.env")
+        );
+        assert_eq!(
+            t("d@h:2222:/srv/a b/.env"),
+            some("d", "h", 2222, "/srv/a b/.env")
+        );
+        assert_eq!(t("d@[::1]:2200:/x"), some("d", "::1", 2200, "/x"));
+        assert_eq!(t("d@[fe80::1]:/x"), some("d", "fe80::1", 22, "/x"));
+        for bad in [
+            "h:/x",
+            "@h:/x",
+            "d@:/x",
+            "d@h",
+            "d@h:x",
+            "d@h:rel",
+            "d@h:0:/x",
+            "d@h:70000:/x",
+            "d@h:/",
+            "d@h:/x/",
+            "d@h:/a\nb",
+            "d@-h:/x",
+            "d@h h:/x",
+            "d@h;x:/x",
+            "a b@h:/x",
+            "d@[nothost]:/x",
+            "d@h:22:",
+        ] {
+            assert_eq!(t(bad), None, "{bad:?}");
+        }
+        assert_eq!(normalise_mode("0640").as_deref(), Some("640"));
+        assert_eq!(normalise_mode("4755"), None);
+        assert!(valid_var("APP_TOKEN") && !valid_var("1A") && !valid_var("A=B"));
+    }
+
+    #[test]
+    fn a_placement_line_never_holds_a_value() {
+        let target = parse_target("d@app.example:/srv/.env").unwrap();
+        let placed = |status: &str, backup: Option<&str>| Placed {
+            status: status.into(),
+            created: backup.is_none(),
+            backup_path: backup.map(String::from),
+            warning: None,
+        };
+        assert_eq!(
+            placed("placed", Some("/srv/.env.storm-bak-1")).line("K", &target, "V"),
+            "placed K as V in app.example:/srv/.env (backup: /srv/.env.storm-bak-1)"
+        );
+        assert!(
+            placed("unchanged", None)
+                .line("K", &target, "V")
+                .starts_with("unchanged K as V")
+        );
     }
 
     #[test]

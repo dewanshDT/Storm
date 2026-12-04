@@ -83,6 +83,10 @@ async fn stub() -> (String, Hits) {
                             r#"{{"set":"pair","members":[{{"name":"API_KEY","kind":"secret","value":"{CANARY}"}},{{"name":"SHORT","kind":"secret","value":"abc"}}]}}"#
                         ),
                     ),
+                    ("POST", "place") => (
+                        200,
+                        r#"{"status":"placed","created":false,"backup_path":"/srv/.env.storm-bak-1","host":"app.example","path":"/srv/.env","var":"APP_TOKEN"}"#.into(),
+                    ),
                     ("POST", "secret") => (
                         201,
                         r#"{"name":"GEN_ONE","fingerprint":"ab12cd34"}"#.into(),
@@ -433,4 +437,61 @@ async fn texts_bound_for_the_server_are_scrubbed_of_delivered_values() {
         events.scrub(&format!("it said {CANARY}!")),
         format!("it said {MARK}!")
     );
+}
+
+fn place_op(patch: serde_json::Value) -> serde_json::Value {
+    let mut op = json!({"op": "place", "name": "API_KEY",
+        "target": {"user": "deploy", "host": "app.example", "port": 22, "path": "/srv/.env"},
+        "var": "APP_TOKEN", "quote": "none"});
+    for (k, v) in patch.as_object().unwrap() {
+        op[k] = v.clone();
+    }
+    json!({"handle": HANDLE, "secret": op})
+}
+
+#[tokio::test]
+async fn a_placement_asks_the_server_and_the_host_never_holds_the_value() {
+    let (host, hits, events, _state) = secret_host().await;
+    let answer = ask(&host, place_op(json!({"mode": "640", "with": "DEPLOY"}))).await;
+    assert_eq!(answer["placed"]["status"], "placed", "{answer}");
+    assert_eq!(answer["placed"]["backup_path"], "/srv/.env.storm-bak-1");
+    let hits = hits.lock().unwrap();
+    assert_eq!(hits.len(), 1);
+    let (method, path, identity, body) = &hits[0];
+    assert_eq!(method, "POST");
+    assert!(path.ends_with("/sessions/ags_SECRET/credentials/secret/API_KEY/place"), "{path}");
+    assert_eq!(identity, "unverified");
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["target"]["user"], "deploy");
+    assert_eq!(body["mode"], "640");
+    assert_eq!(body["with"], "DEPLOY");
+    assert_eq!(body["quote"], "none");
+    assert!(body.get("value").is_none());
+    events.output(CANARY.as_bytes());
+    assert_eq!(ring(&events), CANARY);
+}
+
+#[tokio::test]
+async fn a_malformed_placement_is_refused_without_a_server_call() {
+    let (host, hits, _events, _state) = secret_host().await;
+    let target = |user: &str, host: &str, port: u16, path: &str| {
+        json!({"target": {"user": user, "host": host, "port": port, "path": path}})
+    };
+    for (patch, code) in [
+        (json!({"name": "../x"}), "bad_name"),
+        (json!({"with": "lower"}), "bad_name"),
+        (target("", "h", 22, "/x"), "bad_target"),
+        (target("u", "h/../x", 22, "/x"), "bad_target"),
+        (target("u", "h", 0, "/x"), "bad_target"),
+        (target("u", "h", 22, "x"), "bad_target"),
+        (target("u", "h", 22, "/a\nb"), "bad_target"),
+        (json!({"var": "A-B"}), "bad_var"),
+        (json!({"mode": "4755"}), "bad_mode"),
+        (json!({"mode": "0600"}), "bad_mode"),
+        (json!({"quote": "weird"}), "bad_quote"),
+    ] {
+        let answer = ask(&host, place_op(patch.clone())).await;
+        assert_eq!(answer["error"]["code"], code, "{patch}");
+    }
+    assert!(hits.lock().unwrap().is_empty());
 }
