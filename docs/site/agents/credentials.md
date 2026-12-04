@@ -148,9 +148,10 @@ these events yet.
 - **Logins that a tool owns** (`gh`, `wrangler` and the like) are out of
   scope. Storm doesn't manage a login another tool keeps for itself.
 - **There is no `ssh -A`.** Storm's keys are not forwarded to other machines.
-- **Redaction is best-effort.** For the values a host delivered to a command
-  (secrets, and HTTP values in responses), Storm hides the raw text, its
-  base64 and its URL-encoded form from the session's terminal output. It skips
+- **Redaction is best-effort.** For the secrets a host delivered to a
+  command, Storm hides the raw text, its base64 and its URL-encoded form from
+  the session's terminal output; the server does the same for HTTP values in
+  responses. It skips
   values shorter than 8 bytes, and doesn't catch MIME-wrapped base64, a value
   split by a full-screen program's cursor movement, or other changes to it.
 - **A secret is readable.** Use an SSH or HTTP credential where you can.
