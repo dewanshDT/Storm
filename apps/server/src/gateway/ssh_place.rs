@@ -288,6 +288,7 @@ if [ -n "$existed" ]; then
   if grep -a -E -e "^(export[[:space:]]+)?${var}=" -- "$path" | cmp -s - "$line"; then
     finish x unchanged
   fi
+  tr -d "\\000" < "$path" | cmp -s - "$path" || fail binary_file
   bak=$(mktemp "$path.storm-bak-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") || fail backup_failed
   cp -p -- "$path" "$bak" || { rm -f "$bak"; fail backup_failed; }
   cp -p -- "$path" "$tmp" || fail write_failed
@@ -324,6 +325,7 @@ const REMOTE_REASONS: &[&str] = &[
     "temp_failed",
     "write_failed",
     "short_input",
+    "binary_file",
     "backup_failed",
     "chmod_failed",
     "move_failed",
@@ -917,15 +919,27 @@ mod tests {
     fn bytes_that_are_not_text_survive_a_replacement() {
         let dir = tempdir::TempDir::new("storm-place").unwrap();
         let file = dir.path().join("app.env");
-        let mut original = b"LATIN=caf\xe9\nNUL=a\0b\nTOKEN=old\n".to_vec();
-        original.extend_from_slice(b"TAIL=\xff\xfe\n");
+        let original = b"LATIN=caf\xe9\nTOKEN=old\nTAIL=\xff\xfe\n".to_vec();
         std::fs::write(&file, &original).unwrap();
         assert!(place_file(&file, "TOKEN", None, "new").starts_with("storm:placed "));
         assert_eq!(
             std::fs::read(&file).unwrap(),
-            b"LATIN=caf\xe9\nNUL=a\0b\nTOKEN=new\nTAIL=\xff\xfe\n"
+            b"LATIN=caf\xe9\nTOKEN=new\nTAIL=\xff\xfe\n"
         );
         assert_eq!(place_file(&file, "TOKEN", None, "new"), "storm:unchanged\n");
+    }
+
+    #[test]
+    fn a_file_holding_a_nul_is_refused_untouched() {
+        let dir = tempdir::TempDir::new("storm-place").unwrap();
+        let file = dir.path().join("app.env");
+        std::fs::write(&file, b"NUL=a\0b\nTOKEN=old\n").unwrap();
+        assert_eq!(
+            place_file(&file, "TOKEN", None, "new"),
+            "storm:error binary_file\n"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"NUL=a\0b\nTOKEN=old\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
