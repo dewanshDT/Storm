@@ -25237,6 +25237,8 @@ pub(crate) mod tests {
     }
     mod secret_host_tests {
         include!("ops/secret_host_tests.rs");
+    }
+
     // ---- Decision 165-6: the HTTP broker ----------------------------------
 
     const HTTP_TOKEN: &str = "tok-canary-165-abcdef12";
