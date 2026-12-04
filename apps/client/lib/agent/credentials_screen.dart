@@ -757,7 +757,7 @@ class _CredentialFormState extends State<_CredentialForm> {
       autocorrect: false,
       enableSuggestions: !(value || obscure),
       enableIMEPersonalizedLearning: !(value || obscure),
-      contextMenuBuilder: value || obscure ? StormInput.withoutCopyOrCut : null,
+      allowCopy: !(value || obscure),
       minLines: lines,
       maxLines: lines ?? 1,
       inputFormatters: formatters,

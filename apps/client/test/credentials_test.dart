@@ -886,6 +886,50 @@ void main() {
       expect(b.keys.toSet(), {'description', 'env'});
     });
 
+    testWidgets('the copy and cut shortcuts do nothing in a value field', (
+      tester,
+    ) async {
+      final clip = <String>['before'];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            clip.add((call.arguments as Map)['text'] as String);
+          }
+          if (call.method == 'Clipboard.getData') return {'text': clip.last};
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      final (client, _) = server();
+      await pumpPage(tester, client);
+      await openAdd(tester);
+      await type(tester, 'cred-value', canary);
+      await tester.tap(input('cred-value'));
+      await tester.pump();
+      for (final modifier in [
+        LogicalKeyboardKey.controlLeft,
+        LogicalKeyboardKey.metaLeft,
+      ]) {
+        await tester.sendKeyDownEvent(modifier);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyX);
+        await tester.sendKeyUpEvent(modifier);
+        await tester.pump();
+      }
+      expect(clip, ['before']);
+      expect(
+        tester.widget<TextField>(input('cred-value')).controller!.text,
+        canary,
+      );
+    });
+
     testWidgets('an edit with no change sends nothing', (tester) async {
       final (client, seen) = server();
       await pumpPage(tester, client);

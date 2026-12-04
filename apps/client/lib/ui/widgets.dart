@@ -7,7 +7,8 @@ library;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
-import 'package:flutter/services.dart' show TextInputFormatter;
+import 'package:flutter/services.dart'
+    show LogicalKeyboardKey, TextInputFormatter;
 
 import '../api/storm_connection.dart';
 import 'clipboard_copy.dart';
@@ -929,6 +930,7 @@ class StormInput extends StatelessWidget {
     this.enableSuggestions = true,
     this.enableIMEPersonalizedLearning = true,
     this.contextMenuBuilder,
+    this.allowCopy = true,
     this.enabled = true,
     this.keyboardType,
     this.textCapitalization = TextCapitalization.none,
@@ -957,6 +959,10 @@ class StormInput extends StatelessWidget {
 
   /// Replaces the selection menu, e.g. [withoutCopyOrCut].
   final EditableTextContextMenuBuilder? contextMenuBuilder;
+
+  /// False for a field that holds a secret: no Copy or Cut in the menu, and
+  /// the copy and cut shortcuts do nothing. Paste still works.
+  final bool allowCopy;
   final bool enabled;
   final TextInputType? keyboardType;
   final TextCapitalization textCapitalization;
@@ -991,7 +997,7 @@ class StormInput extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = context.tokens;
-    return TextField(
+    final field = TextField(
       controller: controller,
       focusNode: focusNode,
       autofocus: autofocus,
@@ -999,7 +1005,8 @@ class StormInput extends StatelessWidget {
       autocorrect: autocorrect,
       enableSuggestions: enableSuggestions,
       enableIMEPersonalizedLearning: enableIMEPersonalizedLearning,
-      contextMenuBuilder: contextMenuBuilder ?? _defaultMenu,
+      contextMenuBuilder:
+          contextMenuBuilder ?? (allowCopy ? _defaultMenu : withoutCopyOrCut),
       enabled: enabled,
       keyboardType: keyboardType,
       textCapitalization: textCapitalization,
@@ -1026,6 +1033,22 @@ class StormInput extends StatelessWidget {
             : BoxConstraints(minWidth: t.sp * 4.5, minHeight: t.sp * 2),
         suffixIcon: suffix,
       ),
+    );
+    if (allowCopy) return field;
+    return Shortcuts(
+      shortcuts: const {
+        SingleActivator(LogicalKeyboardKey.keyC, control: true):
+            DoNothingIntent(),
+        SingleActivator(LogicalKeyboardKey.keyC, meta: true): DoNothingIntent(),
+        SingleActivator(LogicalKeyboardKey.keyX, control: true):
+            DoNothingIntent(),
+        SingleActivator(LogicalKeyboardKey.keyX, meta: true): DoNothingIntent(),
+        SingleActivator(LogicalKeyboardKey.insert, control: true):
+            DoNothingIntent(),
+        SingleActivator(LogicalKeyboardKey.delete, shift: true):
+            DoNothingIntent(),
+      },
+      child: field,
     );
   }
 }
