@@ -670,6 +670,7 @@ mod tests {
         token: String,
         fake: Fake,
         unauthorized: Arc<AtomicBool>,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         asked: Arc<Mutex<Vec<Vec<i32>>>>,
         _task: tokio::task::JoinHandle<()>,
     }

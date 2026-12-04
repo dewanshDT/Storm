@@ -246,7 +246,10 @@ pub struct StartCredentials {
 }
 
 /// What the loopback broker presents to the server as this host.
-struct BrokerAuth(Arc<Host>, String);
+struct BrokerAuth(
+    Arc<Host>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] String,
+);
 
 impl crate::http_broker::Auth for BrokerAuth {
     fn token(&self) -> crate::http_broker::BoxFuture<'_, Option<String>> {
@@ -9392,6 +9395,7 @@ args = ["-c", "(trap '' HUP; exec sleep 1000) & echo bg:$!; wait"]
     /// base URL for each valid name; an older server's start gets none, and
     /// the listener goes with the session.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg(unix)]
     async fn an_http_start_gets_a_broker_base_url_and_an_old_start_none() {
         let (host, _seen, _state, roots) = synced_host(&[]).await;
         let mut asked = synced_start("agh_HTTP", "claude-code", None);
