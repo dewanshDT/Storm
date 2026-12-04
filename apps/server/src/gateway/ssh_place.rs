@@ -4,14 +4,19 @@
 //! nowhere else: not argv, not the command string, not a log. The remote side
 //! is one fixed POSIX `sh` script that takes its inputs from stdin.
 
+#![cfg_attr(not(unix), allow(dead_code))]
+
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
 use super::ssh_place_agent::Agent;
 
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(40);
@@ -427,7 +432,13 @@ pub enum PlaceError {
     Unknown,
 }
 
+#[cfg(not(unix))]
+pub fn find_ssh() -> Option<std::path::PathBuf> {
+    None
+}
+
 /// `ssh` from the server's own `PATH`, else the usual places.
+#[cfg(unix)]
 pub fn find_ssh() -> Option<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -464,8 +475,10 @@ fn host_key_algorithms(lines: &[String]) -> String {
 
 /// A 0700 directory removed on drop: the agent socket, the known_hosts file
 /// and the public key live here for one ssh process.
+#[cfg(unix)]
 struct Scratch(std::path::PathBuf);
 
+#[cfg(unix)]
 impl Scratch {
     fn new() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
@@ -476,12 +489,14 @@ impl Scratch {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(unix)]
 fn private_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -570,6 +585,7 @@ fn find_marker(out: &[u8]) -> Option<usize> {
 /// Runs the system `ssh` to the target, logging in with the chosen key
 /// through a one-shot agent that signs only for the host key `lines` name,
 /// writes the line and reads the file back. `rest` is what follows `VAR=`.
+#[cfg(unix)]
 pub async fn place(
     target: &Target,
     lines: &[String],
@@ -664,7 +680,20 @@ pub async fn place(
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+pub async fn place(
+    _: &Target,
+    _: &[String],
+    _: &str,
+    _: &str,
+    _: &str,
+    _: Option<&str>,
+    _: &[u8],
+) -> Result<Done, PlaceError> {
+    Err(PlaceError::ClientMissing)
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};

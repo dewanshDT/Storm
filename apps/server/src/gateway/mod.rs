@@ -22,6 +22,7 @@ pub mod oauth;
 pub mod provider;
 pub mod session;
 pub mod ssh_place;
+#[cfg(unix)]
 pub mod ssh_place_agent;
 pub mod ssh_sign;
 pub mod store;
