@@ -103,6 +103,16 @@ pub const DEFAULT_PROVIDER: &str = "claude-code";
 /// Largest input POST (freeze §11.1).
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
 
+/// What a `start` says the session may use (decision 165): kinds, never names.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct StartCredentials {
+    pub ssh: bool,
+}
+
+/// Whether a session (its id, then its host's) has an ssh credential in
+/// scope, by the same rule signing applies (decision 165-3).
+pub type SshScope = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// A command to a host, sent down its link (freeze §11.5).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "type")]
@@ -177,6 +187,12 @@ pub enum Command {
         /// an old host ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal_brightness: Option<TerminalBrightness>,
+        /// The credentials the session has in scope on a host that can use
+        /// them (decision 165): the host sets up what it needs, such as the
+        /// session's ssh-agent. Omitted when there are none, so every other
+        /// start's bytes are unchanged; an old host ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credentials: Option<StartCredentials>,
     },
     #[serde(rename = "end")]
     End { session: String },
@@ -1157,6 +1173,9 @@ pub struct AgentManager {
     new_workspaces: Mutex<HashMap<String, HostPending>>,
     /// `diag` requests waiting for their host's answer (decision 162-2).
     diag_pending: Mutex<HashMap<String, HostPending>>,
+    /// The gateway's answer to "any ssh credential in scope here" (165-3);
+    /// none until the server wires it, which means none.
+    ssh_scope: Mutex<Option<SshScope>>,
     config_path: PathBuf,
     config: Mutex<AgentConfig>,
     /// The signals taken from hosts (134-9, 144b).
@@ -1323,6 +1342,7 @@ impl AgentManager {
             children: Mutex::new(HashMap::new()),
             new_workspaces: Mutex::new(HashMap::new()),
             diag_pending: Mutex::new(HashMap::new()),
+            ssh_scope: Mutex::new(None),
             config_path,
             config: Mutex::new(config),
             signals: Mutex::new(attention::GATED_SIGNALS),
@@ -2901,6 +2921,7 @@ impl AgentManager {
             launch
         };
         let brightness = TerminalBrightness::parse(req.terminal_brightness.as_deref());
+        let ssh_credentials = self.start_credentials(&record.id, &req.host_id, &caps);
         let mut session_live = SessionLive::new();
         session_live.credential = credential.kind();
         session_live.terminal_brightness = brightness;
@@ -2931,6 +2952,7 @@ impl AgentManager {
                 cwd,
                 typed_input,
                 terminal_brightness: brightness,
+                credentials: ssh_credentials,
             },
         );
         let mut record = record;
@@ -2950,6 +2972,26 @@ impl AgentManager {
     /// The credential kind a session's `start` named, while the server still
     /// holds it in memory (decision 124). Lost on a restart, which fails the
     /// pull closed.
+    pub fn set_ssh_scope(&self, scope: SshScope) {
+        *self.ssh_scope.lock().unwrap() = Some(scope);
+    }
+
+    /// The `start`'s credentials field: set only for a host that says it can
+    /// serve ssh, when an ssh credential is in scope for the session. The
+    /// session's record must exist already.
+    pub(crate) fn start_credentials(
+        &self,
+        session_id: &str,
+        host_id: &str,
+        caps: &Capabilities,
+    ) -> Option<StartCredentials> {
+        if !caps.credentials.iter().any(|k| k == "ssh") {
+            return None;
+        }
+        let scope = self.ssh_scope.lock().unwrap().clone()?;
+        scope(session_id, host_id).then_some(StartCredentials { ssh: true })
+    }
+
     pub fn requested_credential(&self, session_id: &str) -> Option<&'static str> {
         self.live
             .lock()
@@ -5865,6 +5907,7 @@ mod tests {
                 cwd: None,
                 typed_input: None,
                 terminal_brightness: None,
+                credentials: None,
             },
         };
         let start = |provider_credential| start_with(provider_credential, None);

@@ -25,11 +25,11 @@ pub struct Listing {
     pub sets: Vec<SetView>,
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     crate::index::now_rfc3339()
 }
 
-fn record(
+pub(super) fn record(
     auth_db: &crate::auth::AuthDb,
     event: &str,
     user: Option<&str>,
@@ -41,7 +41,7 @@ fn record(
     }
 }
 
-fn detail(row: &Row) -> serde_json::Value {
+pub(super) fn detail(row: &Row) -> serde_json::Value {
     serde_json::json!({"id": row.id, "name": row.name, "kind": row.kind,
                        "fingerprint": row.fingerprint})
 }
@@ -465,7 +465,7 @@ pub(crate) async fn reconcile(state: &Shared) -> anyhow::Result<()> {
 /// launch recorded (a child's), else its workspace's canonical path as the
 /// host reported it. `None` when neither is known, which leaves every
 /// workspace-scoped credential out.
-fn session_cwd(
+pub(super) fn session_cwd(
     state: &Shared,
     session_id: &str,
     caps: Option<&crate::agent::Capabilities>,

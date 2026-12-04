@@ -97,6 +97,8 @@ pub mod scrollback;
 pub mod serve;
 pub mod signin;
 pub mod srp;
+#[cfg(unix)]
+pub mod ssh_agent;
 pub mod status;
 pub mod terminal;
 pub mod transport;

@@ -256,6 +256,7 @@ impl AgentManager {
                     spawn: false,
                     resumed_from: None,
                     child_of: Some(parent.id.clone()),
+                    credentials: self.start_credentials(&child.id, &child.host_id, &caps),
                     cwd,
                     typed_input: None,
                     terminal_brightness: brightness,
