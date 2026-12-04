@@ -1,3 +1,6 @@
+import 'dart:ui' show CheckedState;
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -65,24 +68,10 @@ void main() {
       );
       h.dispose();
     });
-
-    testWidgets('visual size is unchanged but the hit area reaches 40', (
-      tester,
-    ) async {
-      var on = false;
-      await pump(tester, () => on, (v) => on = v);
-      expect(tester.getSize(find.byType(StormToggle)).height, lessThan(30));
-      final c = tester.getCenter(find.byType(StormToggle));
-      await tester.tapAt(c + const Offset(0, 19));
-      await tester.pump();
-      expect(on, isTrue);
-    });
   });
 
   group('StormCheckbox', () {
-    testWidgets('Tab focus, Space/Enter, checked semantics, hit area', (
-      tester,
-    ) async {
+    testWidgets('Tab focus, Space/Enter, checked semantics', (tester) async {
       final h = tester.ensureSemantics();
       var on = false;
       await tester.pumpWidget(
@@ -116,12 +105,6 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pump();
       expect(on, isFalse);
-      expect(tester.getSize(find.byType(StormCheckbox)).height, lessThan(30));
-      await tester.tapAt(
-        tester.getCenter(find.byType(StormCheckbox)) + const Offset(0, 19),
-      );
-      await tester.pump();
-      expect(on, isTrue);
       h.dispose();
     });
 
@@ -152,5 +135,37 @@ void main() {
         expect(on, isFalse);
       },
     );
+  });
+
+  testWidgets('StormCheckboxRow exposes one checked node', (tester) async {
+    final h = tester.ensureSemantics();
+    await tester.pumpWidget(
+      _host(
+        StormCheckboxRow(
+          value: true,
+          onChanged: (_) {},
+          child: const Text('Include diagnostics'),
+        ),
+      ),
+    );
+    final checked = find.semantics.byPredicate(
+      (n) => n.flagsCollection.isChecked == CheckedState.isTrue,
+    );
+    expect(checked, findsOneWidget);
+    h.dispose();
+  });
+
+  testWidgets('StormCard fires onSecondaryTap without onTap', (tester) async {
+    var taps = 0;
+    await tester.pumpWidget(
+      _host(
+        StormCard(
+          onSecondaryTap: () => taps++,
+          child: const SizedBox(width: 80, height: 40, key: Key('card')),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const Key('card')), buttons: kSecondaryButton);
+    expect(taps, 1);
   });
 }

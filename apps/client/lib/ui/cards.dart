@@ -78,13 +78,19 @@ class StormCard extends StatelessWidget {
       color: color ?? t.surface,
       clipBehavior: clip ? Clip.antiAlias : Clip.none,
       shape: RoundedRectangleBorder(borderRadius: r, side: side),
-      child: Tappable(
-        onTap: onTap,
-        onSecondaryTap: onSecondaryTap,
-        semanticLabel: semanticLabel,
-        borderRadius: r,
-        child: Padding(padding: inset, child: child),
-      ),
+      child: onTap != null
+          ? Tappable(
+              onTap: onTap,
+              onSecondaryTap: onSecondaryTap,
+              semanticLabel: semanticLabel,
+              borderRadius: r,
+              child: Padding(padding: inset, child: child),
+            )
+          : GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onSecondaryTap: onSecondaryTap,
+              child: Padding(padding: inset, child: child),
+            ),
     );
   }
 }

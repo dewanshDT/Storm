@@ -71,7 +71,7 @@ Usage scan(Directory lib) {
   for (final shared in sharedFiles) {
     final text = files[shared];
     if (text == null) continue;
-    for (final m in _widgetClass.allMatches(text)) {
+    for (final m in widgetClassPattern.allMatches(text)) {
       defined[m.group(1)!] = shared;
     }
   }
@@ -102,9 +102,12 @@ Usage scan(Directory lib) {
   return Usage(components, _sorted(candidates));
 }
 
-final _widgetClass = RegExp(
-  r'^[ \t]*(?:(?:abstract|final|base)\s+)*class\s+([A-Z]\w*)\s*(?:<[^{]*?>)?\s*'
-  r'extends\s+(?:Stateless|Stateful)Widget\b',
+/// A public widget class declaration; the one definition the scanner and the
+/// coverage test share.
+final widgetClassPattern = RegExp(
+  r'^[ \t]*(?:(?:abstract|final|base|sealed)\s+)*class\s+([A-Z]\w*)\s*'
+  r'(?:<[^{]*?>)?\s*extends\s+'
+  r'(?:StatelessWidget|StatefulWidget|ConsumerWidget|ConsumerStatefulWidget|HookWidget)\b',
   multiLine: true,
 );
 

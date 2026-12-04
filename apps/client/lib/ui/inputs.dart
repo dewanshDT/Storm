@@ -174,19 +174,20 @@ class StormCheckboxRow extends StatelessWidget {
       child: Tappable(
         checked: value,
         borderRadius: borderRadius ?? BorderRadius.circular(t.rChip),
-        minHitSize: 0,
         onTap: live ? () => onChanged!(!value) : null,
         child: Padding(
           padding: padding ?? EdgeInsets.symmetric(vertical: t.sp * 0.5),
           child: Row(
             children: [
-              ExcludeFocus(
-                child: IgnorePointer(
-                  child: StormCheckbox(
-                    key: checkboxKey,
-                    value: value,
-                    size: checkboxSize,
-                    onChanged: onChanged,
+              ExcludeSemantics(
+                child: ExcludeFocus(
+                  child: IgnorePointer(
+                    child: StormCheckbox(
+                      key: checkboxKey,
+                      value: value,
+                      size: checkboxSize,
+                      onChanged: onChanged,
+                    ),
                   ),
                 ),
               ),

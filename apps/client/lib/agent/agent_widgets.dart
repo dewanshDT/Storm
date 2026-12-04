@@ -941,25 +941,27 @@ class WroteRow extends StatelessWidget {
         Text(meta, style: agentMono(t)),
       ],
     );
-    return Tappable(
-      semanticLabel: '$title, $meta',
-      hoverColor: t.surface,
-      borderRadius: radius,
-      minHitSize: 0,
-      onTap: onTap,
-      child: ruled
-          ? Hairline(
-              bottom: true,
-              padding: EdgeInsets.symmetric(vertical: t.sp * 1.25),
-              child: body,
-            )
-          : Padding(
-              padding: EdgeInsets.symmetric(
-                horizontal: t.sp * 1.5,
-                vertical: t.sp * 1.25,
+    return Material(
+      type: MaterialType.transparency,
+      child: Tappable(
+        semanticLabel: '$title, $meta',
+        hoverColor: t.surface,
+        borderRadius: radius,
+        onTap: onTap,
+        child: ruled
+            ? Hairline(
+                bottom: true,
+                padding: EdgeInsets.symmetric(vertical: t.sp * 1.25),
+                child: body,
+              )
+            : Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: t.sp * 1.5,
+                  vertical: t.sp * 1.25,
+                ),
+                child: body,
               ),
-              child: body,
-            ),
+      ),
     );
   }
 }

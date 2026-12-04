@@ -1724,7 +1724,6 @@ class HostSection extends StatelessWidget {
               child: Tappable(
                 key: Key('host-cell-${h.id}'),
                 onTap: revoked ? null : onSelect,
-                minHitSize: 0,
                 child: Padding(
                   padding: EdgeInsets.all(t.sp * 2),
                   child: HostLabel(host: h),
@@ -1785,7 +1784,6 @@ class _PhoneAgentRow extends StatelessWidget {
     return Tappable(
       key: Key('agent-row-$id'),
       onTap: onTap,
-      minHitSize: 0,
       child: Hairline(
         top: true,
         padding: EdgeInsets.symmetric(

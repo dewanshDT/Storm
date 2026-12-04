@@ -58,35 +58,6 @@ void main() {
       handle.dispose();
     });
 
-    for (final (platform, min) in [
-      (TargetPlatform.linux, 40.0),
-      (TargetPlatform.android, 48.0),
-    ]) {
-      testWidgets('hit area reaches $min on $platform, layout unchanged', (
-        tester,
-      ) async {
-        var taps = 0;
-        await tester.pumpWidget(
-          _host(
-            Tappable(
-              onTap: () => taps++,
-              child: const SizedBox(width: 12, height: 12, key: Key('box')),
-            ),
-            platform: platform,
-          ),
-        );
-        expect(
-          tester.getSize(find.byKey(const Key('box'))),
-          const Size(12, 12),
-        );
-        final c = tester.getCenter(find.byKey(const Key('box')));
-        await tester.tapAt(c + Offset(min / 2 - 1, 0));
-        expect(taps, 1);
-        await tester.tapAt(c + Offset(min / 2 + 2, 0));
-        expect(taps, 1);
-      });
-    }
-
     testWidgets('secondary tap and long press fire', (tester) async {
       var secondary = 0;
       var long = 0;

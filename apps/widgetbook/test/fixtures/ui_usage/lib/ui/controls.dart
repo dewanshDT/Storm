@@ -18,4 +18,8 @@ class Unused extends StatefulWidget {
   const Unused({super.key});
 }
 
+final class Sealed extends ConsumerWidget {
+  const Sealed({super.key});
+}
+
 Widget internal() => const Button();
