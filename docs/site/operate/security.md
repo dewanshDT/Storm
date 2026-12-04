@@ -23,6 +23,13 @@ LAN-only firewall rule only after asking ([Firewalls](/docs/install/firewalls/))
 leaked copy of the database alone reveals none of them; that does not protect
 against someone with root or a full backup.
 
+**Credentials you store for agents** ([Credentials](/docs/agents/credentials/))
+are encrypted the same way. SSH and HTTP values stay on the server: agents
+use them without receiving them. A **secret** is different: its value is
+handed to a command on the host, so an agent can read it on any host in its
+scope. Keep secrets to what a command needs, and prefer an SSH or HTTP
+credential.
+
 **On disk (Linux).** The unit runs as a dedicated `storm` user with
 `ProtectSystem=strict` and write access to `/srv/storm` only. That bounds where
 the storage root can go: a root outside `/srv/storm` fails validation as

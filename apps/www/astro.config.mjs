@@ -79,6 +79,7 @@ export default defineConfig({
             "docs/agents/crews",
             "docs/agents/hosts",
             "docs/agents/integrations",
+            "docs/agents/credentials",
             "docs/agents/plugins",
             "docs/agents/claude-login",
             "docs/notifications",
